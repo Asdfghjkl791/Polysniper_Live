@@ -9,6 +9,9 @@ Four parts in one process:
   4. Paper exit   - take-profit ladder, stop-loss, time limit; filled at the WORST price
                     seen during the exit delay
 
+Several entry rules run side by side as paper "twins" (A, B, C), each with its own
+database file, so they can be compared on the same launches.
+
 Prices come straight from each coin's bonding-curve account on Solana (free public
 RPC), so buy/sell quotes include real price impact. Every cost is rounded against us.
 """
@@ -22,7 +25,8 @@ import sqlite3
 import struct
 import threading
 import time
-from dataclasses import dataclass, field
+from collections import deque
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -62,6 +66,14 @@ class Config:
     dev_check: str = os.environ.get("DEV_CHECK", "required")        # required | best_effort | off
     rugcheck: str = os.environ.get("RUGCHECK", "best_effort")       # required | best_effort | off
     rugcheck_max_score: float = _f("RUGCHECK_MAX_SCORE", 40)
+    # extra entry rules used by the twins (0 = rule off)
+    name: str = "A"
+    label: str = "early: buy after 30s of buying"
+    require_dip: float = 0.0        # SOL in curve must have dropped at least this much from a peak
+    min_rise_60: float = 0.0        # SOL in curve must be up at least this much vs 60s ago
+    early_drop_secs: float = 0.0    # stop watching early if the coin is dead by this age
+    early_drop_sol: float = 0.3
+    dev_sold_ok: bool = False       # allow coins whose dev already sold
     # exits
     tp_ladder: str = os.environ.get("TP_LADDER", "0.40:0.5,1.00:1.0")  # gain:fraction of position
     stop_loss: float = _f("STOP_LOSS", 0.25)
@@ -86,6 +98,24 @@ class Config:
                 g, fr = part.split(":")
                 out.append((float(g), float(fr)))
         return sorted(out)
+
+
+def strategies(base: Config) -> list[Config]:
+    """A = the original rule (env settings apply to it). B and C are paper twins."""
+    def path(tag):
+        root, ext = os.path.splitext(base.db_path)
+        return f"{root}_{tag}{ext}"
+    all_ = [
+        base,
+        replace(base, name="B", label="survivor: dumped, still alive and climbing at 5 min", db_path=path("B"),
+                watch_secs=300, min_window_sol=3.0, max_window_sol=40.0, max_fade=0.5, require_dip=0.25,
+                min_rise_60=0.05, early_drop_secs=60, early_drop_sol=0.3, dev_sold_ok=True, max_watch=300),
+        replace(base, name="C", label="strength: 5+ SOL in and still rising at 2 min", db_path=path("C"),
+                watch_secs=120, min_window_sol=5.0, max_window_sol=30.0, max_fade=0.10, min_rise_60=0.10,
+                early_drop_secs=45, early_drop_sol=0.5, max_watch=200),
+    ]
+    want = [x.strip().upper() for x in os.environ.get("STRATEGIES", "A,B,C").split(",")]
+    return [c for c in all_ if c.name in want]
 
 
 TOTAL_SUPPLY = 1_000_000_000.0
@@ -175,6 +205,9 @@ class Tok:
     last: Curve = None
     last_ts: float = 0.0
     peak_rsol: float = 0.0
+    max_dd: float = 0.0             # biggest drop from a peak seen so far (only once 0.5+ SOL was in)
+    hist: deque = field(default_factory=deque)   # (time, rsol) for the last ~60s
+    early_ok: bool = False
     window_sol: float = 0.0
     rug_status: str = "off"
     # entry
@@ -255,6 +288,12 @@ class Engine:
         if c is not None:
             t.last, t.last_ts = c, now
             t.peak_rsol = max(t.peak_rsol, c.rsol)
+            if t.state == "watch":
+                if t.peak_rsol >= 0.5:
+                    t.max_dd = max(t.max_dd, 1 - c.rsol / t.peak_rsol)
+                t.hist.append((now, c.rsol))
+                while len(t.hist) > 1 and t.hist[1][0] <= now - 60:
+                    t.hist.popleft()
         if t.state == "watch":
             return self._watch(t, now)
         if t.state == "entering":
@@ -265,7 +304,13 @@ class Engine:
 
     # -- 2. risk filter, part one (money flow during the watch window)
     def _watch(self, t: Tok, now: float):
-        if now - t.created < self.cfg.watch_secs:
+        cfg, age = self.cfg, now - t.created
+        if cfg.early_drop_secs and not t.early_ok and age >= cfg.early_drop_secs:
+            if t.last is None or t.last.rsol < cfg.early_drop_sol:
+                t.window_sol = t.last.rsol if t.last else 0.0
+                return self._skip(t, "dead_early")
+            t.early_ok = True
+        if age < cfg.watch_secs:
             return None
         c = t.last
         if c is None:
@@ -279,6 +324,12 @@ class Engine:
             return self._skip(t, "already_pumped")
         if t.peak_rsol > 0 and c.rsol < t.peak_rsol * (1 - self.cfg.max_fade):
             return self._skip(t, "fading")
+        if cfg.require_dip and t.max_dd < cfg.require_dip:
+            return self._skip(t, "no_dip")
+        if cfg.min_rise_60:
+            ref = t.hist[0] if t.hist and t.hist[0][0] <= now - 45 else None
+            if ref is None or c.rsol < ref[1] * (1 + cfg.min_rise_60):
+                return self._skip(t, "not_climbing")
         if self.n_open() >= self.cfg.max_open:
             return self._skip(t, "max_open")
         t.state = "checking"
@@ -294,7 +345,7 @@ class Engine:
             if dev_balance is None:
                 if cfg.dev_check == "required":
                     return self._skip(t, "dev_check_failed")
-            elif dev_balance < t.dev_tokens * 0.9:
+            elif dev_balance < t.dev_tokens * 0.9 and not cfg.dev_sold_ok:
                 return self._skip(t, "dev_sold")
             elif dev_balance / TOTAL_SUPPLY * 100 > cfg.max_dev_pct:
                 return self._skip(t, "dev_holds_too_much")
@@ -394,7 +445,7 @@ class Engine:
                          (now, t.proceeds, pnl, reason, t.peak_mult, t.low_mult, t.trade_id))
             self.toks.pop(t.mint, None)
             if self.cfg.trade_alerts:
-                self.notify(f"{'WIN' if pnl > 0 else 'LOSS'} {t.symbol}  {pnl:+.4f} SOL "
+                self.notify(f"[{self.cfg.name}] {'WIN' if pnl > 0 else 'LOSS'} {t.symbol}  {pnl:+.4f} SOL "
                             f"({pnl / t.cost * 100:+.0f}%)  exit: {reason}  held {int(now - t.entry_ts)}s  [paper]")
         else:
             t.state = "open"
@@ -427,7 +478,7 @@ def scoreboard(store: Store, cfg: Config, sol_usd: float = 0, now: float | None 
         lines.append("  exits: " + ", ".join(f"{k} {v[0]} ({v[1]:+.3f})" for k, v in sorted(by.items())))
         return "\n".join(lines)
 
-    out = ["MEME PAPER SNIPER  [paper only]", block("Today", day0), block("All time", 0)]
+    out = [f"[{cfg.name}] {cfg.label}", block("Today", day0), block("All time", 0)]
     skips = store.q("SELECT reason, COUNT(*) c FROM tokens WHERE status='skipped' AND ts>=? GROUP BY reason "
                     "ORDER BY c DESC LIMIT 8", (day0,))
     if skips:
@@ -438,6 +489,11 @@ def scoreboard(store: Store, cfg: Config, sol_usd: float = 0, now: float | None 
     opn = store.q("SELECT COUNT(*) c FROM trades WHERE status='open'")[0]["c"]
     out.append(f"Open now: {opn}")
     return "\n".join(out)
+
+
+def full_board(engines, sol_usd=0) -> str:
+    return "MEME PAPER SNIPER  [paper only]\n\n" + "\n\n".join(
+        scoreboard(e.store, e.cfg, sol_usd) for e in engines)
 
 
 # ----------------------------------------------------------------------------- network
@@ -516,18 +572,20 @@ def run(cfg: Config, run_secs: float = 0):
     from concurrent.futures import ThreadPoolExecutor
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-    store, net = Store(cfg.db_path), Net(cfg)
-    pool = ThreadPoolExecutor(max_workers=6)
-    lock = threading.Lock()          # one lock around the engine and the database
-    engine = Engine(cfg, store, notify=lambda m: pool.submit(net.telegram, m))
+    net = Net(cfg)
+    pool = ThreadPoolExecutor(max_workers=8)
+    lock = threading.Lock()          # one lock around the engines and the databases
+    engines = [Engine(c, Store(c.db_path), notify=lambda m: pool.submit(net.telegram, m)) for c in strategies(cfg)]
+    store = engines[0].store
     stats = {"creates": 0, "polls": 0, "poll_fail": 0, "ws_reconnects": 0}
     stop = threading.Event()
 
     # anything left open from before a restart cannot be priced honestly: close as a total loss
-    for r in store.q("SELECT id, cost_sol, proceeds_sol FROM trades WHERE status='open'"):
-        store.x("UPDATE trades SET status='closed', exit_ts=?, pnl_sol=?, exit_reason='restart_total_loss' WHERE id=?",
-                (time.time(), r["proceeds_sol"] - r["cost_sol"], r["id"]))
-    store.x("UPDATE tokens SET status='skipped', reason='restart' WHERE status='watching'")
+    for e in engines:
+        for r in e.store.q("SELECT id, cost_sol, proceeds_sol FROM trades WHERE status='open'"):
+            e.store.x("UPDATE trades SET status='closed', exit_ts=?, pnl_sol=?, exit_reason='restart_total_loss' "
+                      "WHERE id=?", (time.time(), r["proceeds_sol"] - r["cost_sol"], r["id"]))
+        e.store.x("UPDATE tokens SET status='skipped', reason='restart' WHERE status='watching'")
 
     def scanner():
         backoff = 2
@@ -542,7 +600,8 @@ def run(cfg: Config, run_secs: float = 0):
                     if ev.get("txType") == "create":
                         stats["creates"] += 1
                         with lock:
-                            engine.on_create(ev, time.time())
+                            for e in engines:
+                                e.on_create(ev, time.time())
             except Exception as e:
                 log.warning("feed dropped: %r (retry in %ss)", e, backoff)
             finally:
@@ -554,7 +613,7 @@ def run(cfg: Config, run_secs: float = 0):
             stop.wait(backoff)
             backoff = min(backoff * 2, 60)   # one connection, slow retries: PumpPortal bans reconnect storms
 
-    def check(mint, creator):
+    def check(engine, mint, creator):
         f_dev = pool.submit(net.dev_balance, creator, mint) if cfg.dev_check != "off" else None
         f_rug = pool.submit(net.rugcheck, mint) if cfg.rugcheck != "off" else None
         dev = f_dev.result() if f_dev else None
@@ -567,9 +626,10 @@ def run(cfg: Config, run_secs: float = 0):
         while not stop.is_set():
             t0 = time.time()
             with lock:
-                active = engine.active_curves()
+                per = [(e, e.active_curves()) for e in engines]
+            active = {k for _, a in per for k in a}
             if active:
-                res = net.curves(list(active))
+                res = net.curves(sorted(active))
                 stats["polls"] += 1
                 now = time.time()
                 if res is None:
@@ -579,31 +639,35 @@ def run(cfg: Config, run_secs: float = 0):
                     delay = cfg.poll_secs
                 to_check = []
                 with lock:
-                    for key, mint in active.items():
-                        try:
-                            if engine.on_curve(mint, (res or {}).get(key), now) == "check":
-                                to_check.append((mint, engine.toks[mint].creator))
-                        except Exception:
-                            log.exception("engine error on %s", mint)
-                for mint, creator in to_check:
-                    threading.Thread(target=check, args=(mint, creator), daemon=True).start()
+                    for engine, mine in per:
+                        for key, mint in mine.items():
+                            try:
+                                if engine.on_curve(mint, (res or {}).get(key), now) == "check":
+                                    to_check.append((engine, mint, engine.toks[mint].creator))
+                            except Exception:
+                                log.exception("engine error on %s", mint)
+                for args in to_check:
+                    threading.Thread(target=check, args=args, daemon=True).start()
             stop.wait(max(0.05, delay - (time.time() - t0)))
 
     def reporter():
         net.refresh_sol_usd()
-        net.telegram(f"Meme paper sniper started. Paper only, {cfg.trade_sol} SOL per trade, SOL ${net.sol_usd:.2f}.")
+        net.telegram(f"Meme paper sniper started. Paper only, {cfg.trade_sol} SOL per trade, SOL ${net.sol_usd:.2f}.\n"
+                     + "\n".join(f"[{e.cfg.name}] {e.cfg.label}" for e in engines))
         last_board = last_px = time.time()
         while not stop.wait(30):
             with lock:
-                watching, n_open = len(engine.toks), engine.n_open()
-            log.info("creates=%s active=%s open=%s polls=%s fail=%s reconnects=%s", stats["creates"], watching,
-                     n_open, stats["polls"], stats["poll_fail"], stats["ws_reconnects"])
+                state = " ".join(f"{e.cfg.name}:{len(e.toks)}/{e.n_open()}" for e in engines)
+                done = " ".join("{}:{}t/{:+.3f}".format(e.cfg.name, *e.store.q(
+                    "SELECT COUNT(*), COALESCE(SUM(pnl_sol),0) FROM trades WHERE status='closed'")[0]) for e in engines)
+            log.info("creates=%s active/open %s | closed %s | polls=%s fail=%s reconnects=%s", stats["creates"],
+                     state, done, stats["polls"], stats["poll_fail"], stats["ws_reconnects"])
             if time.time() - last_px > 600:
                 net.refresh_sol_usd()
                 last_px = time.time()
             if time.time() - last_board > cfg.scoreboard_hours * 3600:
                 with lock:
-                    text = scoreboard(store, cfg, net.sol_usd)
+                    text = full_board(engines, net.sol_usd)
                 net.telegram(text)
                 last_board = time.time()
 
@@ -614,14 +678,17 @@ def run(cfg: Config, run_secs: float = 0):
         def do_GET(self):
             with lock:
                 if self.path.startswith("/trades.csv"):
-                    buf, rows = io.StringIO(), store.q("SELECT * FROM trades ORDER BY id")
-                    w = csv.writer(buf)
-                    if rows:
-                        w.writerow(rows[0].keys())
-                        w.writerows([tuple(r) for r in rows])
+                    buf = io.StringIO()
+                    w, head = csv.writer(buf), False
+                    for e in engines:
+                        rows = e.store.q("SELECT * FROM trades ORDER BY id")
+                        if rows and not head:
+                            w.writerow(["strategy"] + list(rows[0].keys()))
+                            head = True
+                        w.writerows([(e.cfg.name,) + tuple(r) for r in rows])
                     body, ctype = buf.getvalue(), "text/csv"
                 else:
-                    body, ctype = scoreboard(store, cfg, net.sol_usd) + f"\n\n{stats}", "text/plain; charset=utf-8"
+                    body, ctype = full_board(engines, net.sol_usd) + f"\n\n{stats}", "text/plain; charset=utf-8"
             data = body.encode()
             self.send_response(200)
             self.send_header("Content-Type", ctype)
