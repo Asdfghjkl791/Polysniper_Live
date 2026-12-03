@@ -12,11 +12,15 @@ Four parts in one process:
 Several entry rules run side by side as paper "twins" (A, B, C), each with its own
 database file, so they can be compared on the same launches.
 
+It also RECORDS (never trades) every coin that graduates off the bonding curve: price,
+liquidity and buy/sell counts every 15s for an hour, so rules can be built from data.
+
 Prices come straight from each coin's bonding-curve account on Solana (free public
 RPC), so buy/sell quotes include real price impact. Every cost is rounded against us.
 """
 import base64
 import csv
+import gzip
 import io
 import json
 import logging
@@ -90,6 +94,10 @@ class Config:
     trade_alerts: int = _i("TRADE_ALERTS", 1)
     scoreboard_hours: float = _f("SCOREBOARD_HOURS", 24)
     sol_usd: float = _f("SOL_USD", 0)
+    # graduate recorder (no trades)
+    record_grads: int = _i("RECORD_GRADS", 1)
+    grad_track_secs: float = _f("GRAD_TRACK_SECS", 3600)
+    grad_poll_secs: float = _f("GRAD_POLL_SECS", 15)
 
     def ladder(self):
         out = []
@@ -496,6 +504,52 @@ def full_board(engines, sol_usd=0) -> str:
         scoreboard(e.store, e.cfg, sol_usd) for e in engines)
 
 
+# ----------------------------------------------------------------------------- graduate recorder
+GRAD_SCHEMA = """
+CREATE TABLE IF NOT EXISTS grads(mint TEXT PRIMARY KEY, ts REAL, raw TEXT);
+CREATE TABLE IF NOT EXISTS samples(
+  mint TEXT, ts REAL, age REAL, dex TEXT, pair TEXT, price_sol REAL, price_usd REAL, liq_usd REAL, liq_sol REAL,
+  buys5 INTEGER, sells5 INTEGER, vol5_usd REAL, fdv REAL);
+CREATE INDEX IF NOT EXISTS samples_mint ON samples(mint, ts);
+CREATE INDEX IF NOT EXISTS samples_ts ON samples(ts);
+"""
+SAMPLE_COLS = "mint,ts,age,dex,pair,price_sol,price_usd,liq_usd,liq_sol,buys5,sells5,vol5_usd,fdv"
+
+
+def is_migration(ev: dict) -> bool:
+    return bool(ev.get("mint")) and "migrat" in str(ev.get("txType", "")).lower()
+
+
+def grad_samples(pairs: list, started: dict, now: float) -> list[tuple]:
+    """Turn a DexScreener reply into one row per coin, using its deepest SOL pool."""
+    best = {}
+    for p in pairs or []:
+        try:
+            mint = p["baseToken"]["address"]
+            liq = float((p.get("liquidity") or {}).get("usd") or 0)
+            if mint in started and (mint not in best or liq > best[mint][0]):
+                best[mint] = (liq, p)
+        except Exception:
+            continue
+    rows = []
+    for mint, (liq, p) in best.items():
+        m5 = (p.get("txns") or {}).get("m5") or {}
+        rows.append((mint, now, now - started[mint], p.get("dexId", ""), p.get("pairAddress", ""),
+                     float(p.get("priceNative") or 0), float(p.get("priceUsd") or 0), liq,
+                     float((p.get("liquidity") or {}).get("quote") or 0), int(m5.get("buys") or 0),
+                     int(m5.get("sells") or 0), float((p.get("volume") or {}).get("m5") or 0), float(p.get("fdv") or 0)))
+    return rows
+
+
+def grads_csv(gstore: "Store", since: float = 0) -> str:
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow(SAMPLE_COLS.split(","))
+    for r in gstore.q(f"SELECT {SAMPLE_COLS} FROM samples WHERE ts>=? ORDER BY mint, ts", (since,)):
+        w.writerow([round(v, 12) if isinstance(v, float) else v for v in tuple(r)])
+    return buf.getvalue()
+
+
 # ----------------------------------------------------------------------------- network
 class Net:
     """Uses only requests + websocket-client (both already in this repo's requirements)."""
@@ -556,6 +610,24 @@ class Net:
         except Exception:
             pass
 
+    def dex_pairs(self, mints: list[str]) -> list | None:
+        try:
+            r = self.http.get("https://api.dexscreener.com/tokens/v1/solana/" + ",".join(mints), timeout=10)
+            return r.json() if r.status_code == 200 else None
+        except Exception:
+            return None
+
+    def telegram_file(self, name: str, data: bytes, caption: str = ""):
+        if not (self.cfg.tg_token and self.cfg.tg_chat):
+            log.info("TG file> %s (%s bytes) %s", name, len(data), caption)
+            return
+        try:
+            self.http.post(f"https://api.telegram.org/bot{self.cfg.tg_token}/sendDocument",
+                           data={"chat_id": self.cfg.tg_chat, "caption": caption},
+                           files={"document": (name, data)}, timeout=60)
+        except Exception as e:
+            log.warning("telegram file failed: %r", e)
+
     def telegram(self, text: str):
         if not (self.cfg.tg_token and self.cfg.tg_chat):
             log.info("TG> %s", text.replace("\n", " | "))
@@ -577,8 +649,13 @@ def run(cfg: Config, run_secs: float = 0):
     lock = threading.Lock()          # one lock around the engines and the databases
     engines = [Engine(c, Store(c.db_path), notify=lambda m: pool.submit(net.telegram, m)) for c in strategies(cfg)]
     store = engines[0].store
-    stats = {"creates": 0, "polls": 0, "poll_fail": 0, "ws_reconnects": 0}
+    stats = {"creates": 0, "polls": 0, "poll_fail": 0, "ws_reconnects": 0, "grads": 0, "grad_samples": 0}
     stop = threading.Event()
+    root, ext = os.path.splitext(cfg.db_path)
+    gstore = Store(f"{root}_grads{ext}")
+    gstore.db.executescript(GRAD_SCHEMA)
+    grads = {r["mint"]: r["ts"] for r in gstore.q("SELECT mint, ts FROM grads WHERE ts>?",
+                                                  (time.time() - cfg.grad_track_secs,))}
 
     # anything left open from before a restart cannot be priced honestly: close as a total loss
     for e in engines:
@@ -594,6 +671,8 @@ def run(cfg: Config, run_secs: float = 0):
             try:
                 ws = websocket.create_connection(cfg.ws_url, timeout=90)
                 ws.send(json.dumps({"method": "subscribeNewToken"}))
+                if cfg.record_grads:
+                    ws.send(json.dumps({"method": "subscribeMigration"}))
                 backoff = 2
                 while not stop.is_set():
                     ev = json.loads(ws.recv())
@@ -602,6 +681,13 @@ def run(cfg: Config, run_secs: float = 0):
                         with lock:
                             for e in engines:
                                 e.on_create(ev, time.time())
+                    elif cfg.record_grads and is_migration(ev):
+                        with lock:
+                            if ev["mint"] not in grads:
+                                grads[ev["mint"]] = time.time()
+                                stats["grads"] += 1
+                                gstore.x("INSERT OR IGNORE INTO grads(mint,ts,raw) VALUES(?,?,?)",
+                                         (ev["mint"], grads[ev["mint"]], json.dumps(ev)[:2000]))
             except Exception as e:
                 log.warning("feed dropped: %r (retry in %ss)", e, backoff)
             finally:
@@ -650,6 +736,30 @@ def run(cfg: Config, run_secs: float = 0):
                     threading.Thread(target=check, args=args, daemon=True).start()
             stop.wait(max(0.05, delay - (time.time() - t0)))
 
+    def grad_recorder():
+        while not stop.wait(cfg.grad_poll_secs):
+            now = time.time()
+            with lock:
+                for m in [m for m, ts in grads.items() if now - ts > cfg.grad_track_secs]:
+                    del grads[m]
+                live = dict(grads)
+            mints = list(live)
+            for i in range(0, len(mints), 30):
+                pairs = net.dex_pairs(mints[i:i + 30])
+                rows = grad_samples(pairs, live, time.time()) if pairs else []
+                if rows:
+                    with lock:
+                        gstore.db.executemany(f"INSERT INTO samples({SAMPLE_COLS}) VALUES({','.join('?' * 13)})", rows)
+                        gstore.db.commit()
+                        stats["grad_samples"] += len(rows)
+
+    def send_grad_export():
+        with lock:
+            text = grads_csv(gstore, time.time() - cfg.scoreboard_hours * 3600 - 3600)
+            n = gstore.q("SELECT COUNT(*) c FROM grads WHERE ts>?", (time.time() - cfg.scoreboard_hours * 3600,))[0]["c"]
+        name = "grads_" + datetime.now(ZoneInfo(cfg.tz)).strftime("%Y%m%d_%H%M") + ".csv.gz"
+        net.telegram_file(name, gzip.compress(text.encode()), f"Graduate recorder: {n} coins. Send this file to Claude.")
+
     def reporter():
         net.refresh_sol_usd()
         net.telegram(f"Meme paper sniper started. Paper only, {cfg.trade_sol} SOL per trade, SOL ${net.sol_usd:.2f}.\n"
@@ -660,8 +770,9 @@ def run(cfg: Config, run_secs: float = 0):
                 state = " ".join(f"{e.cfg.name}:{len(e.toks)}/{e.n_open()}" for e in engines)
                 done = " ".join("{}:{}t/{:+.3f}".format(e.cfg.name, *e.store.q(
                     "SELECT COUNT(*), COALESCE(SUM(pnl_sol),0) FROM trades WHERE status='closed'")[0]) for e in engines)
-            log.info("creates=%s active/open %s | closed %s | polls=%s fail=%s reconnects=%s", stats["creates"],
-                     state, done, stats["polls"], stats["poll_fail"], stats["ws_reconnects"])
+            log.info("creates=%s active/open %s | closed %s | polls=%s fail=%s reconnects=%s | grads=%s tracking=%s "
+                     "samples=%s", stats["creates"], state, done, stats["polls"], stats["poll_fail"],
+                     stats["ws_reconnects"], stats["grads"], len(grads), stats["grad_samples"])
             if time.time() - last_px > 600:
                 net.refresh_sol_usd()
                 last_px = time.time()
@@ -669,6 +780,8 @@ def run(cfg: Config, run_secs: float = 0):
                 with lock:
                     text = full_board(engines, net.sol_usd)
                 net.telegram(text)
+                if cfg.record_grads:
+                    send_grad_export()
                 last_board = time.time()
 
     class Handler(BaseHTTPRequestHandler):
@@ -687,6 +800,8 @@ def run(cfg: Config, run_secs: float = 0):
                             head = True
                         w.writerows([(e.cfg.name,) + tuple(r) for r in rows])
                     body, ctype = buf.getvalue(), "text/csv"
+                elif self.path.startswith("/grads.csv"):
+                    body, ctype = grads_csv(gstore), "text/csv"
                 else:
                     body, ctype = full_board(engines, net.sol_usd) + f"\n\n{stats}", "text/plain; charset=utf-8"
             data = body.encode()
@@ -697,6 +812,8 @@ def run(cfg: Config, run_secs: float = 0):
             self.wfile.write(data)
 
     threads = [threading.Thread(target=f, daemon=True) for f in (scanner, poller, reporter)]
+    if cfg.record_grads:
+        threads.append(threading.Thread(target=grad_recorder, daemon=True))
     if os.environ.get("PORT"):
         srv = ThreadingHTTPServer(("0.0.0.0", int(os.environ["PORT"])), Handler)
         threads.append(threading.Thread(target=srv.serve_forever, daemon=True))
