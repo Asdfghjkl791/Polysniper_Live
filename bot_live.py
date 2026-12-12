@@ -45,7 +45,7 @@ from zoneinfo import ZoneInfo
 import requests
 import websocket
 
-VERSION = "1.0"
+VERSION = "1.1"
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s", stream=sys.stdout)
 log = logging.getLogger("mm")
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -339,6 +339,8 @@ class RUN:
     entries_ok = False
     why = "starting"
     pause_until = 0.0
+    manual_pause = False             # Telegram /pause: no new entries (positions are still paired off)
+    halt = False                     # Telegram /live off: no orders at all
     bal = None
     bal_t = 0.0
     day = day_of(time.time())
@@ -560,8 +562,8 @@ def quote(m, now):
             target, size = -1, SIZE
             inv_ok = (net < CAP) if s == 0 else (-net < CAP)
             deficit = (net < 0) if s == 0 else (net > 0)
-            entry_ok = in_time and zone and inv_ok and not guard and elapsed <= STOP_AT and not m.quiet and RUN.entries_ok and not STOP.is_set()
-            pair_ok = (not entry_ok) and deficit and in_time and zone and not guard and not STOP.is_set()
+            entry_ok = in_time and zone and inv_ok and not guard and elapsed <= STOP_AT and not m.quiet and RUN.entries_ok and not RUN.halt and not RUN.manual_pause and not STOP.is_set()
+            pair_ok = (not entry_ok) and deficit and in_time and zone and not guard and not RUN.halt and not STOP.is_set()
             if (entry_ok or pair_ok) and fu is not None:
                 f = (fu if s == 0 else 1.0 - fu) * 100.0
                 target = min(int(math.floor(f - MARGIN_C + 1e-9)), b.ba - 1)
@@ -939,7 +941,11 @@ def control_worker():
                     err("balance", e)
                     RUN.bal_t = now - 30
             why = ""
-            if RUN.day_pnl <= -DAILY_LOSS_LIMIT:
+            if RUN.halt:
+                why = "switched off from Telegram (/live on to switch back)"
+            elif RUN.manual_pause:
+                why = "paused from Telegram (/resume to continue)"
+            elif RUN.day_pnl <= -DAILY_LOSS_LIMIT:
                 why = f"daily loss limit reached ({RUN.day_pnl:+.2f})"
                 if RUN.loss_alerted != RUN.day:
                     RUN.loss_alerted = RUN.day
@@ -1035,6 +1041,99 @@ def report_worker():
                 tg(s)
         except Exception as e:
             err("report", e)
+
+
+# ── Telegram commands ────────────────────────────────────────────────────────
+# Only messages from TELEGRAM_CHAT_ID are obeyed. LIVE_ENABLED in Railway stays the master switch: Telegram can stop and
+# restart trading, but it cannot turn real orders on for a bot that was started as a dry run.
+STATE_PATH = os.path.join(os.path.dirname(DB_PATH) or ".", "mm_live_state.json")
+HELP = ("commands:\n/status - where things stand\n/pause - no new entries (what is already held is still paired off)\n/resume - continue after /pause\n"
+        "/live off - cancel every order and place none\n/live on - trade again\n/live - show the switch\n/help")
+
+
+def load_state():
+    try:
+        with open(STATE_PATH) as f:
+            j = json.load(f)
+        RUN.manual_pause, RUN.halt = bool(j.get("paused")), bool(j.get("halt"))
+        if RUN.manual_pause or RUN.halt:
+            log.info(f"kept from before the restart: {'switched OFF' if RUN.halt else 'paused'} (Telegram)")
+    except Exception:
+        pass
+
+
+def save_state():
+    try:
+        with open(STATE_PATH, "w") as f:
+            json.dump({"paused": RUN.manual_pause, "halt": RUN.halt, "t": time.time()}, f)
+    except Exception as e:
+        err("state", e)
+
+
+def switch_line():
+    master = "LIVE (real orders)" if LIVE else "DRY RUN (LIVE_ENABLED is off in Railway: no real orders whatever is sent here)"
+    sw = "OFF - no orders" if RUN.halt else ("PAUSED - no new entries" if RUN.manual_pause else "ON")
+    return f"Railway: {master} | Telegram switch: {sw}"
+
+
+def handle_cmd(text):
+    parts = text.strip().lower().split()
+    cmd, arg = parts[0].split("@")[0], (parts[1] if len(parts) > 1 else "")
+    if cmd == "/status":
+        tg(summary() + "\n" + switch_line())
+    elif cmd == "/pause":
+        RUN.manual_pause = True; save_state(); EV.set(); event("tg-pause")
+        tg("paused: no new entries. What is already held is still paired off. /resume to continue.")
+    elif cmd == "/resume":
+        RUN.manual_pause = False; save_state(); EV.set(); event("tg-resume")
+        tg("resumed." + (" (still switched off: send /live on)" if RUN.halt else ""))
+    elif cmd == "/live" and arg == "off":
+        RUN.halt = True; save_state(); EV.set(); event("tg-live-off")
+        if LIVE:
+            time.sleep(1.0)
+            cancel_everything("telegram /live off")
+        tg("switched OFF: every open order is cancelled and none will be placed. Shares already bought are held to the result. /live on to trade again.")
+    elif cmd == "/live" and arg == "on":
+        RUN.halt = False; RUN.manual_pause = False; save_state(); EV.set(); event("tg-live-on")
+        tg("switched ON. " + ("Real orders from the next quote." if LIVE else "But this bot was started as a DRY RUN: set LIVE_ENABLED=on in Railway for real orders."))
+    elif cmd == "/live":
+        tg(switch_line())
+    elif cmd in ("/help", "/start"):
+        tg(HELP)
+
+
+def telegram_worker():
+    off, warned = None, False
+    base = f"https://api.telegram.org/bot{TG_TOKEN}/getUpdates"
+    try:                                     # skip anything sent while the bot was not running
+        r = requests.get(base, params={"timeout": 0, "offset": -1}, timeout=15).json()
+        if r.get("result"):
+            off = r["result"][-1]["update_id"] + 1
+    except Exception:
+        pass
+    while not STOP.is_set():
+        try:
+            r = requests.get(base, params={"timeout": 25, "offset": off}, timeout=35).json()
+            if not r.get("ok"):
+                if r.get("error_code") == 409 and not warned:
+                    warned = True
+                    log.warning("Telegram commands are OFF: another bot is listening with the same Telegram bot token. Give MM-LIVE its own token (BotFather) to use commands.")
+                time.sleep(60)
+                continue
+            for u in r.get("result", []):
+                off = u["update_id"] + 1
+                m = u.get("message") or u.get("edited_message") or {}
+                if str((m.get("chat") or {}).get("id")) != TG_CHAT or not (m.get("text") or "").startswith("/"):
+                    continue
+                try:
+                    handle_cmd(m["text"])
+                except Exception as e:
+                    tg(f"command error: {str(e)[:200]}")
+        except requests.exceptions.ReadTimeout:
+            pass
+        except Exception as e:
+            err("telegram", e)
+            time.sleep(5)
 
 
 # ── start / stop ─────────────────────────────────────────────────────────────
@@ -1150,17 +1249,20 @@ def main():
     signal.signal(signal.SIGINT, on_term)
     threading.Thread(target=db_worker, daemon=True).start()
     log.info(f"MM-LIVE v{VERSION} starting | {'LIVE' if LIVE else 'DRY RUN'} | {SIZE:g} shares per order, cap {CAP:g} | daily loss limit ${DAILY_LOSS_LIMIT:g} | min balance ${MIN_BALANCE:g}")
+    load_state()
     startup_checks()
     for row in db_query("select coalesce(sum(pnl),0), count(*) from markets where day=? and pnl is not null and live=? and (up_sh+dn_sh)>0", (RUN.day, int(LIVE))):
         RUN.day_pnl, RUN.day_mk = float(row[0] or 0), int(row[1] or 0)       # carry today's result over a restart
     workers = [binance_worker, vol_worker, bias_worker, quote_worker, discover_worker, settle_worker, control_worker, report_worker]
     if LIVE:
         workers += [user_ws, keepwarm_worker] + ([heartbeat_worker] if HEARTBEAT else [])
+    if TG_TOKEN and TG_CHAT:
+        workers.append(telegram_worker)
     for w in workers:
         threading.Thread(target=w, daemon=True, name=w.__name__).start()
     event("start", f"v{VERSION} {'LIVE' if LIVE else 'DRY RUN'} size {SIZE:g} cap {CAP:g}")
     tg(f"started v{VERSION} [{'LIVE' if LIVE else 'DRY RUN'}] {SIZE:g} shares per order, cap {CAP:g}, daily loss limit ${DAILY_LOSS_LIMIT:g}. "
-       f"It needs about 3 minutes of prices before its first quote.")
+       f"It needs about 3 minutes of prices before its first quote. " + switch_line() + " | /help for commands")
     while not STOP.is_set():
         time.sleep(1)
 

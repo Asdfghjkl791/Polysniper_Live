@@ -1,4 +1,4 @@
-# MM-LIVE v1.0 — BTC 5-minute market maker (pair-only + settlement fix)
+# MM-LIVE v1.1 — BTC 5-minute market maker (pair-only + settlement fix)
 
 Real-order version of the paper bot's `B5 f40 po .5s tw` (with the quiet-market skip, `q10`). The bot is `bot_live.py`.
 
@@ -49,3 +49,18 @@ Set `LIVE_ENABLED=off` (or remove the service). On shutdown it cancels its open 
 - It tracks only its own orders, so another bot trading the same markets on the same wallet does not confuse its numbers, but they share the cash balance.
 - Post-only orders: it never pays a taker fee.
 - Everything is recorded in the database: `orders` (with timings), `fills`, `markets` (result per market), `events`.
+
+## Telegram commands (v1.1)
+Only messages from `TELEGRAM_CHAT_ID` are obeyed. `LIVE_ENABLED` in Railway stays the master switch.
+
+| Command | What it does |
+|---|---|
+| `/status` | today's result, open market, balance, order speed, both switches |
+| `/pause` | no new entries; what is already held is still paired off |
+| `/resume` | continue after `/pause` |
+| `/live off` | cancel every open order and place none (shares already bought are held to the result) |
+| `/live on` | trade again (real orders only if `LIVE_ENABLED=on` in Railway) |
+| `/live` | show the switches |
+
+The pause / off state is saved next to the database, so it survives a restart.
+MM-LIVE needs its **own** Telegram bot token: two bots listening on one token steal each other's commands.
