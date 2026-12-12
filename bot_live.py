@@ -1,835 +1,1169 @@
 """
-MEME PAPER SNIPER  -  paper trading only. No wallet, no private key, no orders.
+MM-LIVE v1.0  -  BTC 5-minute market maker, "pair-only + settlement fix" (the paper bot's "B5 f40 po .5s tw"), with real orders.
 
-Four parts in one process:
-  1. Scanner      - free PumpPortal feed of new Pump.fun launches
-  2. Risk filter  - dev buy size, serial launchers, early money flow, dev selling, RugCheck
-  3. Paper entry  - simulated buy on the real bonding curve, filled at the WORST price
-                    seen during the entry delay
-  4. Paper exit   - take-profit ladder, stop-loss, time limit; filled at the WORST price
-                    seen during the exit delay
+What it does, in one paragraph
+    On every BTC 5-minute Up/Down market it rests one post-only BUY order on Up and one on Down, 3c below its fair price.
+    Fair price = chance BTC's 60-second average at the end beats the 60-second average before the start (how Polymarket settles),
+    from Binance's price and the last 10 minutes of volatility, nudged slowly toward the market's own price.
+    New positions only in the first 40% of the market; after that it only bids on the side that pairs off what it holds.
+    Orders are pulled for 3 seconds whenever BTC jumps 2bp within a second. Nothing is quoted in the first 15s or the last 60s.
 
-Several entry rules run side by side as paper "twins" (A, B, C), each with its own
-database file, so they can be compared on the same launches.
+Built for speed
+    * reacts to every Binance tick and every order-book change (no fixed 250 ms loop like the paper bot)
+    * one warm HTTP/2 connection to Polymarket, kept alive; orders are signed locally in ~4 ms
+    * cancel and replace are sent at the same moment, in parallel
+    * fills arrive over the user websocket; nothing in the hot path waits on a slow call
+    * every order's timing is recorded (decision -> sent -> answered -> seen on the websocket) and reported
 
-It also RECORDS (never trades) every coin that graduates off the bonding curve: price,
-liquidity and buy/sell counts every 15s for an hour, so rules can be built from data.
+Safety
+    * LIVE_ENABLED must be "on" for real orders. Anything else = dry run (no orders; fills are roughly simulated from real trades)
+    * post-only orders: it can never take liquidity or pay a taker fee
+    * daily loss limit, minimum balance, pause when orders get slow or keep failing, pause when the Binance feed is stale
+    * Polymarket "heartbeat": if this process dies, Polymarket cancels its open orders by itself within ~15 s
+    * on shutdown (SIGTERM) all its open orders are cancelled
+    * logs Polymarket's geoblock answer for this server at start (you are responsible for trading only where it is allowed)
 
-Prices come straight from each coin's bonding-curve account on Solana (free public
-RPC), so buy/sell quotes include real price impact. Every cost is rounded against us.
+Railway variables (same names as the 50secmaker bot where they overlap)
+    POLY_PRIVATE_KEY, POLY_FUNDER, POLY_SIG_TYPE (default 1)      wallet. Never put these anywhere but Railway variables.
+    LIVE_ENABLED         off (default) | on
+    ORDER_SHARES         5      shares per order (Polymarket minimum is 5)
+    CAP_SHARES           15     max lopsided shares in one market before it stops adding to that side (3 x ORDER_SHARES)
+    DAILY_LOSS_LIMIT     50     dollars; new entries stop for the rest of the Toronto day once settled losses reach this
+    MIN_BALANCE          15     dollars; no new entries below this cash balance
+    LAT_STOP             0.9    seconds; if the median of the last 10 orders is slower than this, pause entries for 60 s
+    HEARTBEAT            on     Polymarket dead-man switch (it covers ALL open orders made with this wallet's API key)
+    SPEED_TEST           on     at start (live only): 3 real 5-share orders at 1c, cancelled at once, to prove the keys work and time them
+    TELEGRAM_TOKEN, TELEGRAM_CHAT_ID   optional alerts and summaries (send-only; it never reads messages)
+    TG_SUMMARY_MIN       120    minutes between Telegram summaries (0 = off)
+    DB_PATH              /data/mm_live.db  (put it on a volume)
 """
-import base64
-import csv
-import gzip
-import io
-import json
-import logging
-import os
-import sqlite3
-import struct
-import threading
-import time
+import os, sys, time, json, math, sqlite3, threading, logging, signal, queue
 from collections import deque
-from dataclasses import dataclass, field, replace
-from datetime import datetime, timedelta
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
 from zoneinfo import ZoneInfo
+import requests
+import websocket
 
-log = logging.getLogger("meme")
+VERSION = "1.0"
+logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s", stream=sys.stdout)
+log = logging.getLogger("mm")
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("py_clob_client_v2").setLevel(logging.CRITICAL)   # we log rejected orders ourselves, once
 
+# ── settings ─────────────────────────────────────────────────────────────────
+envf = lambda k, d: float(os.environ.get(k, d))
+on_ = lambda k, d: os.environ.get(k, d).strip().lower() in ("1", "true", "yes", "on")
+LIVE = on_("LIVE_ENABLED", "off")
+POLY_PRIVATE_KEY = os.environ.get("POLY_PRIVATE_KEY", "").strip()
+POLY_FUNDER = os.environ.get("POLY_FUNDER", "").strip()
+POLY_SIG_TYPE = int(os.environ.get("POLY_SIG_TYPE", "1"))
+SIZE = envf("ORDER_SHARES", 5)
+CAP = envf("CAP_SHARES", 3 * SIZE)
+DAILY_LOSS_LIMIT = envf("DAILY_LOSS_LIMIT", 50)
+MIN_BALANCE = envf("MIN_BALANCE", 15)
+LAT_STOP = envf("LAT_STOP", 0.9)
+HEARTBEAT = on_("HEARTBEAT", "on")
+SPEED_TEST = on_("SPEED_TEST", "on")
+TG_TOKEN = os.environ.get("TELEGRAM_TOKEN", "").strip()
+TG_CHAT = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+TG_SUMMARY_MIN = envf("TG_SUMMARY_MIN", 120)
+DB_PATH = os.environ.get("DB_PATH", "/data/mm_live.db")
+QUIET_SKIP_BP = envf("QUIET_SKIP_BP", 10)    # sit out a market if BTC moved less than this (bp, high-low) in the 5 min before it opens; 0 = off
+SIM_LAT = envf("SIM_LAT", 0.25)            # dry run only: pretend an order / cancel takes this long
 
-# ----------------------------------------------------------------------------- config
-def _f(name, default):
-    return float(os.environ.get(name, default))
+# the strategy (identical to the paper bot's "B5 f40 po .5s tw q10" / "TWIN q10"; change only after testing on paper)
+ASSET, TF = "BTC", 5
+LEN = TF * 60
+MARGIN_C = 3            # bid this many cents under fair
+STOP_AT = 0.4           # new entries only in the first 40% of the market
+START_S, END_S = 15, 60 # no quotes in the first 15 s and the last 60 s
+ZONE_LO, ZONE_HI = 15, 85
+JUMP_BP, PULL_S = 2.0, 3.0
+MIN_ORDER = 5.0         # Polymarket's minimum order size, shares
+FEED_STALE = 1.5        # seconds without a Binance price = stand aside
+BOOK_STALE = 5.0
 
+GAMMA = "https://gamma-api.polymarket.com"
+CLOB_BASE = "https://clob.polymarket.com"
+PM_WS = "wss://ws-subscriptions-clob.polymarket.com/ws/market"
+USER_WS = "wss://ws-subscriptions-clob.polymarket.com/ws/user"
+BN_WS = "wss://data-stream.binance.vision/stream?streams=btcusdt@bookTicker"
+TOR = ZoneInfo("America/Toronto")
+day_of = lambda t: datetime.fromtimestamp(t, TOR).strftime("%Y-%m-%d")
+hm = lambda t: datetime.fromtimestamp(t, TOR).strftime("%H:%M:%S")
 
-def _i(name, default):
-    return int(float(os.environ.get(name, default)))
-
-
-@dataclass
-class Config:
-    db_path: str = os.environ.get("MEME_DB_PATH", "/data/meme_paper.db")
-    ws_url: str = os.environ.get("PUMP_WS_URL", "wss://pumpportal.fun/api/data")
-    rpc_url: str = os.environ.get("SOLANA_RPC_URL", "https://api.mainnet-beta.solana.com")
-    tz: str = os.environ.get("REPORT_TZ", "America/Toronto")
-    # trade size and costs
-    trade_sol: float = _f("TRADE_SOL", 0.08)            # about $5 at SOL ~ $65
-    fee_pct: float = _f("FEE_PCT", 1.25)                # Pump.fun bonding-curve fee, each side
-    extra_slip_pct: float = _f("EXTRA_SLIP_PCT", 1.0)   # extra haircut, each side
-    tx_cost_sol: float = _f("TX_COST_SOL", 0.001)       # priority fee + tip, every transaction
-    entry_delay: float = _f("ENTRY_DELAY_SECS", 3)
-    exit_delay: float = _f("EXIT_DELAY_SECS", 3)
-    max_entry_runup: float = _f("MAX_ENTRY_RUNUP", 0.25)  # skip if price runs >25% during the delay
-    # risk filter
-    max_dev_pct: float = _f("MAX_DEV_PCT", 5.0)
-    serial_hours: float = _f("SERIAL_CREATOR_HOURS", 24)
-    watch_secs: float = _f("WATCH_SECS", 30)
-    min_window_sol: float = _f("MIN_WINDOW_SOL", 1.0)   # real SOL bought in during the watch window
-    max_window_sol: float = _f("MAX_WINDOW_SOL", 15.0)
-    max_fade: float = _f("MAX_FADE", 0.20)              # skip if SOL in curve is >20% off its window peak
-    dev_check: str = os.environ.get("DEV_CHECK", "required")        # required | best_effort | off
-    rugcheck: str = os.environ.get("RUGCHECK", "best_effort")       # required | best_effort | off
-    rugcheck_max_score: float = _f("RUGCHECK_MAX_SCORE", 40)
-    # extra entry rules used by the twins (0 = rule off)
-    name: str = "A"
-    label: str = "early: buy after 30s of buying"
-    require_dip: float = 0.0        # SOL in curve must have dropped at least this much from a peak
-    min_rise_60: float = 0.0        # SOL in curve must be up at least this much vs 60s ago
-    early_drop_secs: float = 0.0    # stop watching early if the coin is dead by this age
-    early_drop_sol: float = 0.3
-    dev_sold_ok: bool = False       # allow coins whose dev already sold
-    # exits
-    tp_ladder: str = os.environ.get("TP_LADDER", "0.40:0.5,1.00:1.0")  # gain:fraction of position
-    stop_loss: float = _f("STOP_LOSS", 0.25)
-    max_hold: float = _f("MAX_HOLD_SECS", 600)
-    stale_secs: float = _f("STALE_SECS", 60)            # no price for this long = 100% loss
-    grad_haircut: float = _f("GRAD_HAIRCUT", 0.05)
-    # limits
-    max_open: int = _i("MAX_OPEN", 5)
-    max_watch: int = _i("MAX_WATCH", 90)
-    poll_secs: float = _f("POLL_SECS", 1.0)
-    # reporting
-    tg_token: str = os.environ.get("TELEGRAM_TOKEN", "")
-    tg_chat: str = os.environ.get("TELEGRAM_CHAT_ID", "")
-    trade_alerts: int = _i("TRADE_ALERTS", 1)
-    scoreboard_hours: float = _f("SCOREBOARD_HOURS", 24)
-    sol_usd: float = _f("SOL_USD", 0)
-    # graduate recorder (no trades)
-    record_grads: int = _i("RECORD_GRADS", 1)
-    grad_track_secs: float = _f("GRAD_TRACK_SECS", 3600)
-    grad_poll_secs: float = _f("GRAD_POLL_SECS", 15)
-
-    def ladder(self):
-        out = []
-        for part in self.tp_ladder.split(","):
-            if ":" in part:
-                g, fr = part.split(":")
-                out.append((float(g), float(fr)))
-        return sorted(out)
+STOP = threading.Event()
+EV = threading.Event()                      # "something changed, re-check the quotes"
+POOL = ThreadPoolExecutor(max_workers=12)
+_errs = {}
 
 
-def strategies(base: Config) -> list[Config]:
-    """A = the original rule (env settings apply to it). B and C are paper twins."""
-    def path(tag):
-        root, ext = os.path.splitext(base.db_path)
-        return f"{root}_{tag}{ext}"
-    all_ = [
-        base,
-        replace(base, name="B", label="survivor: dumped, still alive and climbing at 5 min", db_path=path("B"),
-                watch_secs=300, min_window_sol=3.0, max_window_sol=40.0, max_fade=0.5, require_dip=0.25,
-                min_rise_60=0.05, early_drop_secs=60, early_drop_sol=0.3, dev_sold_ok=True, max_watch=300),
-        replace(base, name="C", label="strength: 5+ SOL in and still rising at 2 min", db_path=path("C"),
-                watch_secs=120, min_window_sol=5.0, max_window_sol=30.0, max_fade=0.10, min_rise_60=0.10,
-                early_drop_secs=45, early_drop_sol=0.5, max_watch=200),
-    ]
-    want = [x.strip().upper() for x in os.environ.get("STRATEGIES", "A,B,C").split(",")]
-    return [c for c in all_ if c.name in want]
+def err(where, e):
+    n = _errs.get(where, 0) + 1
+    _errs[where] = n
+    if n <= 5 or n % 100 == 0:
+        log.warning(f"{where}: {type(e).__name__}: {str(e)[:300]} (#{n})")
 
 
-TOTAL_SUPPLY = 1_000_000_000.0
+def tg(msg):
+    if not (TG_TOKEN and TG_CHAT):
+        return
+    def send():
+        try:
+            requests.post(f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage",
+                          data={"chat_id": TG_CHAT, "text": ("MM-LIVE: " + msg)[:4000], "disable_web_page_preview": "true"}, timeout=15)
+        except Exception as e:
+            err("tg", e)
+    POOL.submit(send)
 
 
-# ----------------------------------------------------------------------------- curve math
-@dataclass
-class Curve:
-    vsol: float      # virtual SOL reserves
-    vtok: float      # virtual token reserves
-    rsol: float      # real SOL paid in by buyers
-    complete: bool = False
-
-    @property
-    def price(self):
-        return self.vsol / self.vtok if self.vtok else 0.0
+def ncdf(x):
+    return 0.5 * (1.0 + math.erf(x / math.sqrt(2.0)))
 
 
-def decode_curve(b64: str) -> Curve:
-    d = base64.b64decode(b64)
-    vtok, vsol, _rtok, rsol, _sup = struct.unpack_from("<QQQQQ", d, 8)
-    return Curve(vsol=vsol / 1e9, vtok=vtok / 1e6, rsol=rsol / 1e9, complete=bool(d[48]))
+# ── database (written by its own thread, never in the hot path) ──────────────
+DBQ = queue.Queue()
 
 
-def buy_tokens(c: Curve, sol_budget: float, cfg: Config) -> float:
-    """Tokens received for sol_budget (budget includes the Pump.fun fee)."""
-    net = sol_budget / (1 + cfg.fee_pct / 100)
-    tokens = c.vtok * net / (c.vsol + net)
-    return tokens * (1 - cfg.extra_slip_pct / 100)
-
-
-def sell_sol(c: Curve, tokens: float, cfg: Config, haircut: float = 0.0) -> float:
-    """Net SOL back for selling tokens into the curve, after fee, slippage and tx cost."""
-    if tokens <= 0 or c.vtok <= 0:
-        return 0.0
-    gross = c.vsol * tokens / (c.vtok + tokens)
-    net = gross * (1 - cfg.fee_pct / 100) * (1 - cfg.extra_slip_pct / 100) * (1 - haircut)
-    return max(net - cfg.tx_cost_sol, 0.0)
-
-
-# ----------------------------------------------------------------------------- storage
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS tokens(
-  mint TEXT PRIMARY KEY, ts REAL, creator TEXT, name TEXT, symbol TEXT, curve TEXT,
-  dev_tokens REAL, dev_sol REAL, status TEXT, reason TEXT, window_sol REAL, rug_status TEXT, rug_score REAL);
-CREATE INDEX IF NOT EXISTS tokens_creator ON tokens(creator, ts);
-CREATE INDEX IF NOT EXISTS tokens_ts ON tokens(ts);
-CREATE TABLE IF NOT EXISTS trades(
-  id INTEGER PRIMARY KEY AUTOINCREMENT, mint TEXT, symbol TEXT, entry_ts REAL, exit_ts REAL,
-  cost_sol REAL, tokens REAL, entry_price REAL, signal_price REAL, proceeds_sol REAL DEFAULT 0,
-  pnl_sol REAL, status TEXT, exit_reason TEXT, peak_mult REAL DEFAULT 1, low_mult REAL DEFAULT 1,
-  window_sol REAL, rug_status TEXT);
-CREATE TABLE IF NOT EXISTS fills(
-  id INTEGER PRIMARY KEY AUTOINCREMENT, trade_id INTEGER, ts REAL, frac REAL, sol_net REAL, reason TEXT);
-"""
-
-
-class Store:
-    def __init__(self, path):
-        d = os.path.dirname(path)
+def db_worker():
+    try:
+        d = os.path.dirname(DB_PATH)
         if d:
             os.makedirs(d, exist_ok=True)
-        self.db = sqlite3.connect(path, check_same_thread=False)
-        self.db.row_factory = sqlite3.Row
-        self.db.executescript(SCHEMA)
-        self.db.commit()
-
-    def x(self, sql, args=()):
-        cur = self.db.execute(sql, args)
-        self.db.commit()
-        return cur
-
-    def q(self, sql, args=()):
-        return self.db.execute(sql, args).fetchall()
-
-
-# ----------------------------------------------------------------------------- engine
-@dataclass
-class Tok:
-    mint: str
-    curve_key: str
-    creator: str
-    symbol: str
-    created: float
-    dev_tokens: float
-    state: str = "watch"            # watch | checking | entering | open | exiting
-    last: Curve = None
-    last_ts: float = 0.0
-    peak_rsol: float = 0.0
-    max_dd: float = 0.0             # biggest drop from a peak seen so far (only once 0.5+ SOL was in)
-    hist: deque = field(default_factory=deque)   # (time, rsol) for the last ~60s
-    early_ok: bool = False
-    window_sol: float = 0.0
-    rug_status: str = "off"
-    # entry
-    signal_ts: float = 0.0
-    signal_price: float = 0.0
-    worst_entry: Curve = None
-    # position
-    trade_id: int = 0
-    cost: float = 0.0
-    tokens: float = 0.0
-    tokens_left: float = 0.0
-    proceeds: float = 0.0
-    entry_ts: float = 0.0
-    steps_done: int = 0
-    peak_mult: float = 1.0
-    low_mult: float = 1.0
-    # pending exit
-    exit_frac: float = 0.0
-    exit_reason: str = ""
-    exit_deadline: float = 0.0
-    worst_exit: Curve = None
-    exit_haircut: float = 0.0
-
-
-class Engine:
-    """All decisions live here. No network: checks are passed in, time is passed in.
-    Not thread-safe by itself: the runner holds one lock around every call."""
-
-    def __init__(self, cfg: Config, store: Store, notify=None):
-        self.cfg, self.store = cfg, store
-        self.notify = notify or (lambda msg: None)
-        self.toks: dict[str, Tok] = {}
-        self.ladder = cfg.ladder()
-
-    # -- helpers
-    def active_curves(self):
-        return {t.curve_key: t.mint for t in self.toks.values()}
-
-    def n_open(self):
-        return sum(1 for t in self.toks.values() if t.state in ("entering", "open", "exiting"))
-
-    def _skip(self, t: Tok, reason: str):
-        self.store.x("UPDATE tokens SET status='skipped', reason=?, window_sol=?, rug_status=? WHERE mint=?",
-                     (reason, t.window_sol, t.rug_status, t.mint))
-        self.toks.pop(t.mint, None)
-
-    # -- 1. scanner
-    def on_create(self, ev: dict, now: float):
-        mint = ev.get("mint")
-        if not mint or mint in self.toks or self.store.q("SELECT 1 FROM tokens WHERE mint=?", (mint,)):
-            return
-        creator = ev.get("traderPublicKey", "")
-        dev_tokens = float(ev.get("initialBuy") or 0)
-        row = (mint, now, creator, (ev.get("name") or "")[:60], (ev.get("symbol") or "")[:20],
-               ev.get("bondingCurveKey", ""), dev_tokens, float(ev.get("solAmount") or 0))
-        reason = None
-        if ev.get("pool", "pump") != "pump" or not ev.get("bondingCurveKey"):
-            reason = "not_pump_curve"
-        elif ev.get("is_mayhem_mode"):
-            reason = "mayhem_mode"
-        elif dev_tokens / TOTAL_SUPPLY * 100 > self.cfg.max_dev_pct:
-            reason = "dev_buy_too_big"
-        elif self.store.q("SELECT 1 FROM tokens WHERE creator=? AND ts>? LIMIT 1",
-                          (creator, now - self.cfg.serial_hours * 3600)):
-            reason = "serial_creator"
-        elif len(self.toks) >= self.cfg.max_watch:
-            reason = "watch_full"
-        self.store.x("INSERT INTO tokens(mint,ts,creator,name,symbol,curve,dev_tokens,dev_sol,status,reason) "
-                     "VALUES(?,?,?,?,?,?,?,?,?,?)", row + ("skipped" if reason else "watching", reason))
-        if not reason:
-            self.toks[mint] = Tok(mint, ev["bondingCurveKey"], creator, row[4], now, dev_tokens)
-
-    # -- price update for one token; returns "check" when the watch window is over
-    def on_curve(self, mint: str, c: Curve | None, now: float):
-        t = self.toks.get(mint)
-        if not t:
-            return None
-        if c is not None:
-            t.last, t.last_ts = c, now
-            t.peak_rsol = max(t.peak_rsol, c.rsol)
-            if t.state == "watch":
-                if t.peak_rsol >= 0.5:
-                    t.max_dd = max(t.max_dd, 1 - c.rsol / t.peak_rsol)
-                t.hist.append((now, c.rsol))
-                while len(t.hist) > 1 and t.hist[1][0] <= now - 60:
-                    t.hist.popleft()
-        if t.state == "watch":
-            return self._watch(t, now)
-        if t.state == "entering":
-            return self._entering(t, c, now)
-        if t.state in ("open", "exiting"):
-            return self._position(t, c, now)
-        return None
-
-    # -- 2. risk filter, part one (money flow during the watch window)
-    def _watch(self, t: Tok, now: float):
-        cfg, age = self.cfg, now - t.created
-        if cfg.early_drop_secs and not t.early_ok and age >= cfg.early_drop_secs:
-            if t.last is None or t.last.rsol < cfg.early_drop_sol:
-                t.window_sol = t.last.rsol if t.last else 0.0
-                return self._skip(t, "dead_early")
-            t.early_ok = True
-        if age < cfg.watch_secs:
-            return None
-        c = t.last
-        if c is None:
-            return self._skip(t, "no_price")
-        t.window_sol = c.rsol
-        if c.complete:
-            return self._skip(t, "already_graduated")
-        if c.rsol < self.cfg.min_window_sol:
-            return self._skip(t, "too_little_buying")
-        if c.rsol > self.cfg.max_window_sol:
-            return self._skip(t, "already_pumped")
-        if t.peak_rsol > 0 and c.rsol < t.peak_rsol * (1 - self.cfg.max_fade):
-            return self._skip(t, "fading")
-        if cfg.require_dip and t.max_dd < cfg.require_dip:
-            return self._skip(t, "no_dip")
-        if cfg.min_rise_60:
-            ref = t.hist[0] if t.hist and t.hist[0][0] <= now - 45 else None
-            if ref is None or c.rsol < ref[1] * (1 + cfg.min_rise_60):
-                return self._skip(t, "not_climbing")
-        if self.n_open() >= self.cfg.max_open:
-            return self._skip(t, "max_open")
-        t.state = "checking"
-        return "check"
-
-    # -- 2. risk filter, part two (results of the dev-wallet and RugCheck lookups)
-    def on_checks(self, mint: str, dev_balance: float | None, rug: dict | None, now: float):
-        t = self.toks.get(mint)
-        if not t or t.state != "checking":
-            return
-        cfg = self.cfg
-        if cfg.dev_check != "off":
-            if dev_balance is None:
-                if cfg.dev_check == "required":
-                    return self._skip(t, "dev_check_failed")
-            elif dev_balance < t.dev_tokens * 0.9 and not cfg.dev_sold_ok:
-                return self._skip(t, "dev_sold")
-            elif dev_balance / TOTAL_SUPPLY * 100 > cfg.max_dev_pct:
-                return self._skip(t, "dev_holds_too_much")
-        if cfg.rugcheck != "off":
-            if rug is None:
-                t.rug_status = "unknown"
-                if cfg.rugcheck == "required":
-                    return self._skip(t, "rugcheck_unavailable")
-            else:
-                score = float(rug.get("score_normalised") or 0)
-                danger = [r for r in (rug.get("risks") or []) if str(r.get("level", "")).lower() == "danger"]
-                t.rug_status = "ok"
-                if danger:
-                    t.rug_status = "danger"
-                    return self._skip(t, "rugcheck_danger")
-                if score > cfg.rugcheck_max_score:
-                    t.rug_status = "high_score"
-                    return self._skip(t, "rugcheck_score")
-        if self.n_open() >= cfg.max_open:
-            return self._skip(t, "max_open")
-        if t.last is None or now - t.last_ts > 5:
-            return self._skip(t, "no_price")
-        t.state, t.signal_ts, t.signal_price, t.worst_entry = "entering", now, t.last.price, t.last
-
-    # -- 3. paper entry: worst price seen during the delay
-    def _entering(self, t: Tok, c: Curve | None, now: float):
-        if c is not None and c.price > t.worst_entry.price:
-            t.worst_entry = c
-        if now - t.signal_ts < self.cfg.entry_delay:
-            return None
-        w = t.worst_entry
-        if t.last.complete:
-            return self._skip(t, "already_graduated")
-        if w.price > t.signal_price * (1 + self.cfg.max_entry_runup):
-            return self._skip(t, "entry_missed_runup")
-        t.tokens = t.tokens_left = buy_tokens(w, self.cfg.trade_sol, self.cfg)
-        t.cost = self.cfg.trade_sol + self.cfg.tx_cost_sol
-        t.entry_ts, t.state = now, "open"
-        t.peak_mult = t.low_mult = self._mult(t, t.last)
-        cur = self.store.x(
-            "INSERT INTO trades(mint,symbol,entry_ts,cost_sol,tokens,entry_price,signal_price,status,window_sol,rug_status)"
-            " VALUES(?,?,?,?,?,?,?,?,?,?)",
-            (t.mint, t.symbol, now, t.cost, t.tokens, w.price, t.signal_price, "open", t.window_sol, t.rug_status))
-        t.trade_id = cur.lastrowid
-        self.store.x("UPDATE tokens SET status='traded', window_sol=?, rug_status=? WHERE mint=?",
-                     (t.window_sol, t.rug_status, t.mint))
-        return None
-
-    # -- 4. paper exit
-    def _mult(self, t: Tok, c: Curve) -> float:
-        """Value of what we still hold, after all selling costs, vs what it cost."""
-        basis = t.cost * (t.tokens_left / t.tokens)
-        return sell_sol(c, t.tokens_left, self.cfg) / basis if basis > 0 else 0.0
-
-    def _position(self, t: Tok, c: Curve | None, now: float):
-        cfg = self.cfg
-        if now - t.last_ts > cfg.stale_secs:           # price feed gone: assume total loss
-            return self._fill(t, None, 1.0, "no_price_total_loss", now)
-        if c is None:
-            return None
-        m = self._mult(t, c)
-        t.peak_mult, t.low_mult = max(t.peak_mult, m), min(t.low_mult, m)
-        if t.state == "exiting":
-            if c.price < t.worst_exit.price:
-                t.worst_exit = c
-            if now >= t.exit_deadline:
-                self._fill(t, t.worst_exit, t.exit_frac, t.exit_reason, now, t.exit_haircut)
-            return None
-        frac, reason, haircut = 0.0, "", 0.0
-        if c.complete:
-            frac, reason, haircut = 1.0, "graduated", cfg.grad_haircut
-        elif m <= 1 - cfg.stop_loss:
-            frac, reason = 1.0, "stop_loss"
-        elif now - t.entry_ts >= cfg.max_hold:
-            frac, reason = 1.0, "time_limit"
-        elif t.steps_done < len(self.ladder) and m >= 1 + self.ladder[t.steps_done][0]:
-            gain, f = self.ladder[t.steps_done]
-            last_step = t.steps_done == len(self.ladder) - 1
-            frac, reason = (1.0 if last_step else f), f"take_profit_{int(gain * 100)}"
-            t.steps_done += 1
-        if frac:
-            t.state, t.exit_frac, t.exit_reason, t.exit_haircut = "exiting", frac, reason, haircut
-            t.exit_deadline, t.worst_exit = now + cfg.exit_delay, c
-        return None
-
-    def _fill(self, t: Tok, c: Curve | None, frac: float, reason: str, now: float, haircut: float = 0.0):
-        sell = t.tokens_left * frac
-        got = sell_sol(c, sell, self.cfg, haircut) if c is not None else 0.0
-        t.tokens_left -= sell
-        t.proceeds += got
-        self.store.x("INSERT INTO fills(trade_id,ts,frac,sol_net,reason) VALUES(?,?,?,?,?)",
-                     (t.trade_id, now, frac, got, reason))
-        if t.tokens_left <= t.tokens * 1e-9:
-            pnl = t.proceeds - t.cost
-            self.store.x("UPDATE trades SET exit_ts=?, proceeds_sol=?, pnl_sol=?, status='closed', exit_reason=?, "
-                         "peak_mult=?, low_mult=? WHERE id=?",
-                         (now, t.proceeds, pnl, reason, t.peak_mult, t.low_mult, t.trade_id))
-            self.toks.pop(t.mint, None)
-            if self.cfg.trade_alerts:
-                self.notify(f"[{self.cfg.name}] {'WIN' if pnl > 0 else 'LOSS'} {t.symbol}  {pnl:+.4f} SOL "
-                            f"({pnl / t.cost * 100:+.0f}%)  exit: {reason}  held {int(now - t.entry_ts)}s  [paper]")
-        else:
-            t.state = "open"
-            self.store.x("UPDATE trades SET proceeds_sol=?, peak_mult=?, low_mult=? WHERE id=?",
-                         (t.proceeds, t.peak_mult, t.low_mult, t.trade_id))
-
-
-# ----------------------------------------------------------------------------- scoreboard
-def scoreboard(store: Store, cfg: Config, sol_usd: float = 0, now: float | None = None) -> str:
-    now = now or time.time()
-    tz = ZoneInfo(cfg.tz)
-    day0 = datetime.fromtimestamp(now, tz).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
-    usd = (lambda s: f" (${s * sol_usd:+.2f})") if sol_usd else (lambda s: "")
-
-    def block(label, since):
-        rows = store.q("SELECT pnl_sol, exit_reason FROM trades WHERE status='closed' AND exit_ts>=?", (since,))
-        seen = store.q("SELECT COUNT(*) c FROM tokens WHERE ts>=?", (since,))[0]["c"]
-        if not rows:
-            return f"{label}: no closed trades yet ({seen} launches seen)"
-        pnls = sorted((r["pnl_sol"] for r in rows), reverse=True)
-        net, wins = sum(pnls), sum(1 for p in pnls if p > 0)
-        ex3 = sum(pnls[3:])
-        lines = [f"{label}: {len(pnls)} trades | win {wins / len(pnls) * 100:.0f}% | net {net:+.4f} SOL{usd(net)}",
-                 (f"  without the 3 best trades: {ex3:+.4f} SOL | " if len(pnls) > 3 else "  ") + f"{seen} launches seen"]
-        by = {}
-        for r in rows:
-            b = by.setdefault(r["exit_reason"], [0, 0.0])
-            b[0] += 1
-            b[1] += r["pnl_sol"]
-        lines.append("  exits: " + ", ".join(f"{k} {v[0]} ({v[1]:+.3f})" for k, v in sorted(by.items())))
-        return "\n".join(lines)
-
-    out = [f"[{cfg.name}] {cfg.label}", block("Today", day0), block("All time", 0)]
-    skips = store.q("SELECT reason, COUNT(*) c FROM tokens WHERE status='skipped' AND ts>=? GROUP BY reason "
-                    "ORDER BY c DESC LIMIT 8", (day0,))
-    if skips:
-        out.append("Skipped today: " + ", ".join(f"{r['reason']} {r['c']}" for r in skips))
-    rug = store.q("SELECT rug_status, COUNT(*) c, SUM(pnl_sol) p FROM trades WHERE status='closed' GROUP BY rug_status")
-    if rug:
-        out.append("By RugCheck result: " + ", ".join(f"{r['rug_status']} {r['c']} ({r['p']:+.3f})" for r in rug))
-    opn = store.q("SELECT COUNT(*) c FROM trades WHERE status='open'")[0]["c"]
-    out.append(f"Open now: {opn}")
-    return "\n".join(out)
-
-
-def full_board(engines, sol_usd=0) -> str:
-    return "MEME PAPER SNIPER  [paper only]\n\n" + "\n\n".join(
-        scoreboard(e.store, e.cfg, sol_usd) for e in engines)
-
-
-# ----------------------------------------------------------------------------- graduate recorder
-GRAD_SCHEMA = """
-CREATE TABLE IF NOT EXISTS grads(mint TEXT PRIMARY KEY, ts REAL, raw TEXT);
-CREATE TABLE IF NOT EXISTS samples(
-  mint TEXT, ts REAL, age REAL, dex TEXT, pair TEXT, price_sol REAL, price_usd REAL, liq_usd REAL, liq_sol REAL,
-  buys5 INTEGER, sells5 INTEGER, vol5_usd REAL, fdv REAL);
-CREATE INDEX IF NOT EXISTS samples_mint ON samples(mint, ts);
-CREATE INDEX IF NOT EXISTS samples_ts ON samples(ts);
-"""
-SAMPLE_COLS = "mint,ts,age,dex,pair,price_sol,price_usd,liq_usd,liq_sol,buys5,sells5,vol5_usd,fdv"
-
-
-def is_migration(ev: dict) -> bool:
-    return bool(ev.get("mint")) and "migrat" in str(ev.get("txType", "")).lower()
-
-
-def grad_samples(pairs: list, started: dict, now: float) -> list[tuple]:
-    """Turn a DexScreener reply into one row per coin, using its deepest SOL pool."""
-    best = {}
-    for p in pairs or []:
+        con = sqlite3.connect(DB_PATH)
+    except Exception as e:
+        log.warning(f"database at {DB_PATH} not usable ({e}); using ./mm_live.db")
+        con = sqlite3.connect("mm_live.db")
+    con.execute("PRAGMA journal_mode=WAL")
+    con.executescript("""
+    create table if not exists orders(id text primary key, o int, side int, px int, size real, matched real default 0, status text, live int,
+        t_dec real, t_sent real, t_resp real, t_ws real, t_cx_dec real, t_cx_resp real, fair real, mid real, bb int, ba int, sec_left real, net_before real, note text);
+    create table if not exists fills(ts real, id text, o int, side int, px int, qty real, src text);
+    create table if not exists markets(o int primary key, cond text, live int, up_sh real, up_cost real, dn_sh real, dn_cost real, result text, pnl real, day text, settled real,
+        kt real, official_start real, official_end real);
+    create table if not exists events(ts real, kind text, note text);
+    """)
+    con.commit()
+    last = time.time()
+    while True:
         try:
-            mint = p["baseToken"]["address"]
-            liq = float((p.get("liquidity") or {}).get("usd") or 0)
-            if mint in started and (mint not in best or liq > best[mint][0]):
-                best[mint] = (liq, p)
-        except Exception:
-            continue
-    rows = []
-    for mint, (liq, p) in best.items():
-        m5 = (p.get("txns") or {}).get("m5") or {}
-        rows.append((mint, now, now - started[mint], p.get("dexId", ""), p.get("pairAddress", ""),
-                     float(p.get("priceNative") or 0), float(p.get("priceUsd") or 0), liq,
-                     float((p.get("liquidity") or {}).get("quote") or 0), int(m5.get("buys") or 0),
-                     int(m5.get("sells") or 0), float((p.get("volume") or {}).get("m5") or 0), float(p.get("fdv") or 0)))
-    return rows
-
-
-def grads_csv(gstore: "Store", since: float = 0) -> str:
-    buf = io.StringIO()
-    w = csv.writer(buf)
-    w.writerow(SAMPLE_COLS.split(","))
-    for r in gstore.q(f"SELECT {SAMPLE_COLS} FROM samples WHERE ts>=? ORDER BY mint, ts", (since,)):
-        w.writerow([round(v, 12) if isinstance(v, float) else v for v in tuple(r)])
-    return buf.getvalue()
-
-
-# ----------------------------------------------------------------------------- network
-class Net:
-    """Uses only requests + websocket-client (both already in this repo's requirements)."""
-
-    def __init__(self, cfg: Config):
-        import requests
-        self.cfg = cfg
-        self.http = requests.Session()
-        self.sol_usd = cfg.sol_usd
-
-    def rpc(self, method, params):
+            item = DBQ.get(timeout=1)
+        except queue.Empty:
+            item = None
         try:
-            r = self.http.post(self.cfg.rpc_url, json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params},
-                               timeout=8)
-            return r.json().get("result") if r.status_code == 200 else None
-        except Exception:
-            return None
-
-    def curves(self, keys: list[str]) -> dict[str, Curve] | None:
-        out = {}
-        for i in range(0, len(keys), 100):
-            chunk = keys[i:i + 100]
-            res = self.rpc("getMultipleAccounts", [chunk, {"encoding": "base64", "commitment": "confirmed",
-                                                           "dataSlice": {"offset": 0, "length": 49}}])
-            if res is None:
-                return None
-            for k, acc in zip(chunk, res.get("value") or []):
-                if acc and acc.get("data"):
+            if item is not None:
+                if isinstance(item, tuple) and item and item[0] == "__query__":
+                    _, sql, params, box, done = item
                     try:
-                        out[k] = decode_curve(acc["data"][0])
-                    except Exception:
-                        pass
-        return out
-
-    def dev_balance(self, creator: str, mint: str) -> float | None:
-        res = self.rpc("getTokenAccountsByOwner", [creator, {"mint": mint},
-                                                   {"encoding": "jsonParsed", "commitment": "confirmed"}])
-        if res is None:
-            return None
-        try:
-            return sum(float(a["account"]["data"]["parsed"]["info"]["tokenAmount"]["uiAmount"] or 0)
-                       for a in res.get("value") or [])
-        except Exception:
-            return None
-
-    def rugcheck(self, mint: str) -> dict | None:
-        try:
-            r = self.http.get(f"https://api.rugcheck.xyz/v1/tokens/{mint}/report/summary", timeout=8)
-            return r.json() if r.status_code == 200 else None
-        except Exception:
-            return None
-
-    def refresh_sol_usd(self):
-        try:
-            r = self.http.get("https://api.coingecko.com/api/v3/simple/price?ids=solana&vs_currencies=usd", timeout=8)
-            if r.status_code == 200:
-                self.sol_usd = float(r.json()["solana"]["usd"])
-        except Exception:
-            pass
-
-    def dex_pairs(self, mints: list[str]) -> list | None:
-        try:
-            r = self.http.get("https://api.dexscreener.com/tokens/v1/solana/" + ",".join(mints), timeout=10)
-            return r.json() if r.status_code == 200 else None
-        except Exception:
-            return None
-
-    def telegram_file(self, name: str, data: bytes, caption: str = ""):
-        if not (self.cfg.tg_token and self.cfg.tg_chat):
-            log.info("TG file> %s (%s bytes) %s", name, len(data), caption)
-            return
-        try:
-            self.http.post(f"https://api.telegram.org/bot{self.cfg.tg_token}/sendDocument",
-                           data={"chat_id": self.cfg.tg_chat, "caption": caption},
-                           files={"document": (name, data)}, timeout=60)
+                        box.append(con.execute(sql, params).fetchall())
+                    except Exception as e:
+                        box.append(e)
+                    done.set()
+                else:
+                    con.execute(*item)
+            if time.time() - last > 1 or (item is None):
+                con.commit()
+                last = time.time()
         except Exception as e:
-            log.warning("telegram file failed: %r", e)
+            err("db", e)
 
-    def telegram(self, text: str):
-        if not (self.cfg.tg_token and self.cfg.tg_chat):
-            log.info("TG> %s", text.replace("\n", " | "))
-            return
+
+def db(sql, params=()):
+    DBQ.put((sql, params))
+
+
+def db_query(sql, params=(), timeout=10):
+    box, done = [], threading.Event()
+    DBQ.put(("__query__", sql, params, box, done))
+    if not done.wait(timeout) or not box or isinstance(box[0], Exception):
+        return []
+    return box[0]
+
+
+def event(kind, note=""):
+    log.info(f"[{kind}] {note}")
+    db("insert into events values(?,?,?)", (time.time(), kind, note[:500]))
+
+
+# ── Binance price ────────────────────────────────────────────────────────────
+class PX:
+    mid = 0.0
+    t = 0.0                      # when the last price arrived
+    h1 = deque()                 # (t, mid) for the last second
+    sec = deque(maxlen=1300)     # one sample a second
+    sig = 0.0                    # volatility per sqrt(second), last 10 minutes
+    pull_until = 0.0
+    jumps = 0
+    msgs = 0
+
+
+def binance_worker():
+    while not STOP.is_set():
         try:
-            self.http.post(f"https://api.telegram.org/bot{self.cfg.tg_token}/sendMessage",
-                           json={"chat_id": self.cfg.tg_chat, "text": text}, timeout=10)
-        except Exception as e:
-            log.warning("telegram failed: %r", e)
-
-
-def run(cfg: Config, run_secs: float = 0):
-    import websocket   # websocket-client
-    from concurrent.futures import ThreadPoolExecutor
-    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-
-    net = Net(cfg)
-    pool = ThreadPoolExecutor(max_workers=8)
-    lock = threading.Lock()          # one lock around the engines and the databases
-    engines = [Engine(c, Store(c.db_path), notify=lambda m: pool.submit(net.telegram, m)) for c in strategies(cfg)]
-    store = engines[0].store
-    stats = {"creates": 0, "polls": 0, "poll_fail": 0, "ws_reconnects": 0, "grads": 0, "grad_samples": 0}
-    stop = threading.Event()
-    root, ext = os.path.splitext(cfg.db_path)
-    gstore = Store(f"{root}_grads{ext}")
-    gstore.db.executescript(GRAD_SCHEMA)
-    grads = {r["mint"]: r["ts"] for r in gstore.q("SELECT mint, ts FROM grads WHERE ts>?",
-                                                  (time.time() - cfg.grad_track_secs,))}
-
-    # anything left open from before a restart cannot be priced honestly: close as a total loss
-    for e in engines:
-        for r in e.store.q("SELECT id, cost_sol, proceeds_sol FROM trades WHERE status='open'"):
-            e.store.x("UPDATE trades SET status='closed', exit_ts=?, pnl_sol=?, exit_reason='restart_total_loss' "
-                      "WHERE id=?", (time.time(), r["proceeds_sol"] - r["cost_sol"], r["id"]))
-        e.store.x("UPDATE tokens SET status='skipped', reason='restart' WHERE status='watching'")
-
-    def scanner():
-        backoff = 2
-        while not stop.is_set():
-            ws = None
-            try:
-                ws = websocket.create_connection(cfg.ws_url, timeout=90)
-                ws.send(json.dumps({"method": "subscribeNewToken"}))
-                if cfg.record_grads:
-                    ws.send(json.dumps({"method": "subscribeMigration"}))
-                backoff = 2
-                while not stop.is_set():
-                    ev = json.loads(ws.recv())
-                    if ev.get("txType") == "create":
-                        stats["creates"] += 1
-                        with lock:
-                            for e in engines:
-                                e.on_create(ev, time.time())
-                    elif cfg.record_grads and is_migration(ev):
-                        with lock:
-                            if ev["mint"] not in grads:
-                                grads[ev["mint"]] = time.time()
-                                stats["grads"] += 1
-                                gstore.x("INSERT OR IGNORE INTO grads(mint,ts,raw) VALUES(?,?,?)",
-                                         (ev["mint"], grads[ev["mint"]], json.dumps(ev)[:2000]))
-            except Exception as e:
-                log.warning("feed dropped: %r (retry in %ss)", e, backoff)
-            finally:
-                try:
-                    ws and ws.close()
-                except Exception:
-                    pass
-            stats["ws_reconnects"] += 1
-            stop.wait(backoff)
-            backoff = min(backoff * 2, 60)   # one connection, slow retries: PumpPortal bans reconnect storms
-
-    def check(engine, mint, creator):
-        f_dev = pool.submit(net.dev_balance, creator, mint) if cfg.dev_check != "off" else None
-        f_rug = pool.submit(net.rugcheck, mint) if cfg.rugcheck != "off" else None
-        dev = f_dev.result() if f_dev else None
-        rug = f_rug.result() if f_rug else None
-        with lock:
-            engine.on_checks(mint, dev, rug, time.time())
-
-    def poller():
-        delay = cfg.poll_secs
-        while not stop.is_set():
-            t0 = time.time()
-            with lock:
-                per = [(e, e.active_curves()) for e in engines]
-            active = {k for _, a in per for k in a}
-            if active:
-                res = net.curves(sorted(active))
-                stats["polls"] += 1
+            ws = websocket.create_connection(BN_WS, timeout=10)
+            ws.settimeout(10)
+            log.info("binance connected")
+            while not STOP.is_set():
+                raw = ws.recv()
+                if not raw:
+                    continue
+                d = json.loads(raw).get("data")
+                if not d:
+                    continue
+                mid = (float(d["b"]) + float(d["a"])) / 2
                 now = time.time()
-                if res is None:
-                    stats["poll_fail"] += 1
-                    delay = min(delay * 1.5, 10)
-                else:
-                    delay = cfg.poll_secs
-                to_check = []
-                with lock:
-                    for engine, mine in per:
-                        for key, mint in mine.items():
-                            try:
-                                if engine.on_curve(mint, (res or {}).get(key), now) == "check":
-                                    to_check.append((engine, mint, engine.toks[mint].creator))
-                            except Exception:
-                                log.exception("engine error on %s", mint)
-                for args in to_check:
-                    threading.Thread(target=check, args=args, daemon=True).start()
-            stop.wait(max(0.05, delay - (time.time() - t0)))
-
-    def grad_recorder():
-        while not stop.wait(cfg.grad_poll_secs):
-            now = time.time()
-            with lock:
-                for m in [m for m, ts in grads.items() if now - ts > cfg.grad_track_secs]:
-                    del grads[m]
-                live = dict(grads)
-            mints = list(live)
-            for i in range(0, len(mints), 30):
-                pairs = net.dex_pairs(mints[i:i + 30])
-                rows = grad_samples(pairs, live, time.time()) if pairs else []
-                if rows:
-                    with lock:
-                        gstore.db.executemany(f"INSERT INTO samples({SAMPLE_COLS}) VALUES({','.join('?' * 13)})", rows)
-                        gstore.db.commit()
-                        stats["grad_samples"] += len(rows)
-
-    def send_grad_export():
-        with lock:
-            text = grads_csv(gstore, time.time() - cfg.scoreboard_hours * 3600 - 3600)
-            n = gstore.q("SELECT COUNT(*) c FROM grads WHERE ts>?", (time.time() - cfg.scoreboard_hours * 3600,))[0]["c"]
-        name = "grads_" + datetime.now(ZoneInfo(cfg.tz)).strftime("%Y%m%d_%H%M") + ".csv.gz"
-        net.telegram_file(name, gzip.compress(text.encode()), f"Graduate recorder: {n} coins. Send this file to Claude.")
-
-    def reporter():
-        net.refresh_sol_usd()
-        net.telegram(f"Meme paper sniper started. Paper only, {cfg.trade_sol} SOL per trade, SOL ${net.sol_usd:.2f}.\n"
-                     + "\n".join(f"[{e.cfg.name}] {e.cfg.label}" for e in engines))
-        last_board = last_px = time.time()
-        while not stop.wait(30):
-            with lock:
-                state = " ".join(f"{e.cfg.name}:{len(e.toks)}/{e.n_open()}" for e in engines)
-                done = " ".join("{}:{}t/{:+.3f}".format(e.cfg.name, *e.store.q(
-                    "SELECT COUNT(*), COALESCE(SUM(pnl_sol),0) FROM trades WHERE status='closed'")[0]) for e in engines)
-            log.info("creates=%s active/open %s | closed %s | polls=%s fail=%s reconnects=%s | grads=%s tracking=%s "
-                     "samples=%s", stats["creates"], state, done, stats["polls"], stats["poll_fail"],
-                     stats["ws_reconnects"], stats["grads"], len(grads), stats["grad_samples"])
-            if time.time() - last_px > 600:
-                net.refresh_sol_usd()
-                last_px = time.time()
-            if time.time() - last_board > cfg.scoreboard_hours * 3600:
-                with lock:
-                    text = full_board(engines, net.sol_usd)
-                net.telegram(text)
-                if cfg.record_grads:
-                    send_grad_export()
-                last_board = time.time()
-
-    class Handler(BaseHTTPRequestHandler):
-        def log_message(self, *a):
+                PX.msgs += 1
+                h = PX.h1
+                h.append((now, mid))
+                while h and now - h[0][0] > 1.0:
+                    h.popleft()
+                PX.mid, PX.t = mid, now
+                if not PX.sec or now - PX.sec[-1][0] >= 1.0:
+                    PX.sec.append((now, mid))
+                if len(h) > 1:
+                    mv = (mid / h[0][1] - 1) * 1e4
+                    if abs(mv) >= JUMP_BP and now > PX.pull_until - PULL_S + 1.0:
+                        PX.jumps += 1
+                        PX.pull_until = now + PULL_S
+                EV.set()
+        except Exception as e:
+            err("binance", e)
+        try:
+            ws.close()
+        except Exception:
             pass
+        time.sleep(0.5)
 
-        def do_GET(self):
-            with lock:
-                if self.path.startswith("/trades.csv"):
-                    buf = io.StringIO()
-                    w, head = csv.writer(buf), False
-                    for e in engines:
-                        rows = e.store.q("SELECT * FROM trades ORDER BY id")
-                        if rows and not head:
-                            w.writerow(["strategy"] + list(rows[0].keys()))
-                            head = True
-                        w.writerows([(e.cfg.name,) + tuple(r) for r in rows])
-                    body, ctype = buf.getvalue(), "text/csv"
-                elif self.path.startswith("/grads.csv"):
-                    body, ctype = grads_csv(gstore), "text/csv"
-                else:
-                    body, ctype = full_board(engines, net.sol_usd) + f"\n\n{stats}", "text/plain; charset=utf-8"
-            data = body.encode()
-            self.send_response(200)
-            self.send_header("Content-Type", ctype)
-            self.send_header("Content-Length", str(len(data)))
-            self.end_headers()
-            self.wfile.write(data)
 
-    threads = [threading.Thread(target=f, daemon=True) for f in (scanner, poller, reporter)]
-    if cfg.record_grads:
-        threads.append(threading.Thread(target=grad_recorder, daemon=True))
-    if os.environ.get("PORT"):
-        srv = ThreadingHTTPServer(("0.0.0.0", int(os.environ["PORT"])), Handler)
-        threads.append(threading.Thread(target=srv.serve_forever, daemon=True))
-    for t in threads:
-        t.start()
+def vol_worker():
+    while not STOP.is_set():
+        time.sleep(1)
+        try:
+            sc = list(PX.sec)[-600:]
+            if len(sc) < 120:
+                PX.sig = 0.0
+                continue
+            q = 0.0
+            for (t0, p0), (t1, p1) in zip(sc, sc[1:]):
+                r = math.log(p1 / p0) / math.sqrt(max(0.5, t1 - t0))
+                q += r * r
+            PX.sig = math.sqrt(q / (len(sc) - 1))
+        except Exception as e:
+            err("vol", e)
+
+
+# ── Polymarket trading client ────────────────────────────────────────────────
+_clob = None
+_clob_lock = threading.Lock()
+
+
+def clob():
+    global _clob
+    with _clob_lock:
+        if _clob is not None:
+            return _clob
+        if not POLY_PRIVATE_KEY:
+            raise RuntimeError("POLY_PRIVATE_KEY is not set")
+        if POLY_SIG_TYPE in (1, 2) and not POLY_FUNDER:
+            raise RuntimeError("POLY_FUNDER (your Polymarket wallet address) is not set")
+        from py_clob_client_v2 import ClobClient
+        c = ClobClient(CLOB_BASE, chain_id=137, key=POLY_PRIVATE_KEY, signature_type=POLY_SIG_TYPE, funder=POLY_FUNDER or None)
+        c.set_api_creds(c.create_or_derive_api_key())
+        _clob = c
+        log.info("connected to Polymarket for trading")
+        return c
+
+
+def balance():
+    from py_clob_client_v2 import BalanceAllowanceParams, AssetType
+    r = clob().get_balance_allowance(BalanceAllowanceParams(asset_type=AssetType.COLLATERAL, signature_type=POLY_SIG_TYPE))
+    return float(r.get("balance", 0)) / 1e6
+
+
+def api_error_text(e):
+    m = getattr(e, "error_msg", None)
+    if isinstance(m, dict):
+        m = m.get("error") or m.get("errorMsg") or m.get("error_msg") or json.dumps(m)
+    return str(m if m is not None else e)[:200]
+
+
+# ── state ────────────────────────────────────────────────────────────────────
+class Side:
+    __slots__ = ("live", "posting", "next_try")
+
+    def __init__(self):
+        self.live = None        # the order we believe is resting on this side
+        self.posting = False    # a new order is on its way
+        self.next_try = 0.0
+
+
+class Book:
+    __slots__ = ("bids", "asks", "bb", "ba", "ts")
+
+    def __init__(self):
+        self.bids, self.asks, self.bb, self.ba, self.ts = {}, {}, 0, 100, 0.0
+
+
+class Mkt:
+    def __init__(self, o, cond, up, dn):
+        self.o, self.end, self.cond = o, o + LEN, cond
+        self.tok = (up, dn)
+        self.book = (Book(), Book())
+        self.sides = (Side(), Side())
+        self.orders = {}                     # id -> order dict (every order we ever placed here)
+        self.dying = {}                      # id -> time of the last cancel request, until confirmed gone
+        self.sh = [0.0, 0.0]
+        self.cost = [0.0, 0.0]
+        self.kt = None                       # start line: Binance 60 s average before the open
+        self.quiet = None                    # True = BTC was too quiet in the 5 min before the open: no new entries here
+        self.rg5 = None                      # BTC high-low range of those 5 min, bp
+        self.bias, self.bias_ok = 0.0, False
+        self.fair = None
+        self.lock = threading.RLock()
+        self.closed = False
+        self.ws = None
+        self.live = LIVE
+        self.fills = 0
+
+
+MK = {}                 # o -> Mkt (current and next)
+PENDING = []            # closed markets waiting for their result
+ORD = {}                # order id -> (Mkt, order)   (live mode: to route websocket events)
+ORPHAN = {}             # order id -> (time, size_matched)  websocket news that arrived before the order's own answer did
+ST_LOCK = threading.Lock()
+
+
+class RUN:
+    started = time.time()
+    entries_ok = False
+    why = "starting"
+    pause_until = 0.0
+    bal = None
+    bal_t = 0.0
+    day = day_of(time.time())
+    day_pnl = 0.0
+    day_mk = 0
+    day_fills = 0
+    loss_alerted = ""
+    post_lat = deque(maxlen=400)     # (t, decision->answer seconds, sign seconds)
+    cx_lat = deque(maxlen=400)
+    ws_lat = deque(maxlen=400)       # decision -> seen on the user websocket
+    post_err = 0
+    post_ok = 0
+    post_rej = 0
+    consec_err = 0
+    cancels = 0
+    blocked = None                   # geoblock answer
+    dry_n = 0
+    hb_ok = 0
+    hb_fail = 0
+    user_ws_t = 0.0
+
+
+def med(xs):
+    xs = sorted(xs)
+    return xs[len(xs) // 2] if xs else float("nan")
+
+
+def pct(xs, p):
+    xs = sorted(xs)
+    return xs[min(len(xs) - 1, int(len(xs) * p))] if xs else float("nan")
+
+
+# ── fills ────────────────────────────────────────────────────────────────────
+def apply_matched(m, od, new, src, exact=False):
+    """set an order's filled quantity (cumulative). exact=True may also lower it (after a failed trade)."""
+    with m.lock:
+        old = od["matched"]
+        new = min(float(new), od["size"])
+        if new <= old + 1e-9 and not (exact and new < old - 1e-9):
+            return
+        d = new - old
+        od["matched"] = new
+        s = od["side"]
+        m.sh[s] += d
+        m.cost[s] += d * od["px"] / 100.0
+        m.fills += 1
+        RUN.day_fills += 1
+        db("insert into fills values(?,?,?,?,?,?,?)", (time.time(), od["id"], m.o, s, od["px"], d, src))
+        db("update orders set matched=? where id=?", (new, od["id"]))
+        log.info(f"FILL {'Up' if s == 0 else 'Down'} {d:+.2f} @ {od['px']}c ({src}) | market {hm(m.o)} now Up {m.sh[0]:.2f} / Down {m.sh[1]:.2f}")
+    EV.set()
+
+
+def register_order(m, od):
+    with ST_LOCK:
+        ORD[od["id"]] = (m, od)
+        o = ORPHAN.pop(od["id"], None)
+    if o:
+        apply_matched(m, od, o[1], "ws-early")
+
+
+# ── sending orders ───────────────────────────────────────────────────────────
+def do_post(m, s, px, size, t_dec, ctx):
+    side = m.sides[s]
+    oid, note, ok, rejected = None, "", False, False
+    t_sent = t_resp = time.time()
     try:
-        if run_secs:
-            time.sleep(run_secs)
+        if m.live:
+            from py_clob_client_v2 import OrderArgs, OrderType, PartialCreateOrderOptions
+            import py_clob_client_v2.client as cm
+            c = clob()
+            order = c.create_order(OrderArgs(token_id=m.tok[s], price=px / 100.0, size=size, side="BUY"),
+                                   PartialCreateOrderOptions(tick_size="0.01", neg_risk=False))
+            owner = c.creds.api_key or ""
+            payload = (cm.order_to_json_v2(order, owner, OrderType.GTC, True, False) if cm._is_v2_order(order)
+                       else cm.order_to_json_v1(order, owner, OrderType.GTC, True, False))
+            ser = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
+            headers = c._l2_headers("POST", cm.POST_ORDER, body=payload, serialized_body=ser)
+            t_sent = time.time()
+            resp = c._post(f"{c.host}{cm.POST_ORDER}", headers=headers, data=ser) or {}
+            t_resp = time.time()
+            if isinstance(resp, dict) and resp.get("success") and resp.get("orderID") and not resp.get("errorMsg"):
+                oid, ok = str(resp["orderID"]), True
+                note = str(resp.get("status", ""))
+            else:
+                note = str((resp.get("errorMsg") or resp) if isinstance(resp, dict) else resp)[:200]
         else:
-            while True:
-                time.sleep(3600)
-    finally:
-        stop.set()
-    return store, stats, net
+            time.sleep(SIM_LAT)
+            t_resp = time.time()
+            RUN.dry_n += 1
+            oid, ok, note = f"dry-{int(t_resp * 1000)}-{RUN.dry_n}", True, "dry"
+    except Exception as e:
+        t_resp = time.time()
+        note = api_error_text(e)
+    low = note.lower()
+    if not ok and any(w in low for w in ("post-only", "postonly", "post only", "cross", "not yet ready", "delayed", "minimum")):
+        rejected = True          # the price moved under us (or the market is not open yet); not a fault
+    if not ok and "balance" in low:
+        RUN.bal_t = 0            # re-check the balance right away
+    with m.lock:
+        side.posting = False
+        if ok:
+            od = {"id": oid, "side": s, "px": px, "size": size, "matched": 0.0, "state": "live", "t_dec": t_dec, "t_resp": t_resp, "t_ws": None, "t_cx": None}
+            m.orders[oid] = od
+            side.live = od
+            RUN.post_ok += 1
+            RUN.consec_err = 0
+            RUN.post_lat.append((t_resp, t_resp - t_dec, t_sent - t_dec))
+            db("insert or replace into orders(id,o,side,px,size,matched,status,live,t_dec,t_sent,t_resp,fair,mid,bb,ba,sec_left,net_before,note) values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+               (oid, m.o, s, px, size, 0.0, "live", int(m.live), t_dec, t_sent, t_resp, ctx[0], ctx[1], ctx[2], ctx[3], ctx[4], ctx[5], note))
+        else:
+            side.next_try = time.time() + (2.0 if "minimum" in low else 0.15 if rejected else 0.5)
+            if rejected:
+                RUN.post_rej += 1
+            else:
+                RUN.post_err += 1
+                RUN.consec_err += 1
+                err("order", RuntimeError(note))
+    if ok and m.live:
+        register_order(m, od)
+    if ok and (m.closed or STOP.is_set()):        # it landed after we stopped quoting this market: take it straight back
+        with m.lock:
+            od["state"] = "dying"
+            m.dying[oid] = time.time()
+        do_cancel(m, [od], time.time())
+    EV.set()
+
+
+def do_cancel(m, ods, t_dec):
+    ids = [od["id"] for od in ods]
+    canceled, notc = [], {}
+    try:
+        if m.live:
+            r = clob().cancel_orders(ids) or {}
+            canceled = list(r.get("canceled") or [])
+            notc = dict(r.get("not_canceled") or {})
+        else:
+            time.sleep(SIM_LAT)
+            canceled = ids
+    except Exception as e:
+        err("cancel", e)
+        return                                  # stays in m.dying; the quote loop asks again
+    t = time.time()
+    RUN.cancels += len(ids)
+    RUN.cx_lat.append((t, t - t_dec))
+    resync = []
+    with m.lock:
+        for od in ods:
+            i = od["id"]
+            if i in canceled or i in notc:
+                od["state"] = "gone"
+                m.dying.pop(i, None)
+                db("update orders set status=?, t_cx_dec=?, t_cx_resp=?, note=coalesce(note,'')||? where id=?",
+                   ("cancelled" if i in canceled else "gone", t_dec, t, (" | " + str(notc.get(i))[:80]) if i in notc else "", i))
+                if i in notc:
+                    resync.append(od)
+    for od in resync:                           # "not cancelled" usually means it was filled: make sure we counted it
+        POOL.submit(sync_order, m, od)
+
+
+def sync_order(m, od):
+    """ask Polymarket how much of this order is filled (the authoritative number)"""
+    if not m.live:
+        return
+    try:
+        r = clob().get_order(od["id"]) or {}
+        sm = r.get("size_matched")
+        if sm is not None:
+            apply_matched(m, od, float(sm), "sync", exact=True)
+    except Exception as e:
+        err("sync_order", e)
+
+
+# ── the quoting logic (same rules as the paper bot) ──────────────────────────
+def model_up(m, now):
+    S, sg, tau = PX.mid, PX.sig, m.end - now
+    if m.kt is None or S <= 0 or sg <= 0 or tau <= 0:
+        return None
+    return ncdf(math.log(S / m.kt) / (sg * math.sqrt(max(20.0, tau - 40.0))))
+
+
+def book_ok(m, now):
+    bu, bd = m.book
+    return bu.bb > 0 and bu.ba < 100 and bd.bb > 0 and bd.ba < 100 and now - bu.ts < BOOK_STALE and now - bd.ts < BOOK_STALE
+
+
+def quote(m, now):
+    with m.lock:
+        if m.closed:
+            return
+        if m.kt is None and now >= m.o:
+            pts = [p for t, p in PX.sec if m.o - 60 <= t < m.o]
+            if len(pts) >= 45:
+                m.kt = sum(pts) / len(pts)
+        if m.quiet is None and now >= m.o:
+            pts = [p for t, p in PX.sec if m.o - 300 <= t < m.o]
+            if len(pts) >= 240:
+                m.rg5 = (max(pts) / min(pts) - 1) * 1e4
+                m.quiet = QUIET_SKIP_BP > 0 and m.rg5 < QUIET_SKIP_BP
+                if m.quiet:
+                    log.info(f"QUIET {hm(m.o)[:5]} market: BTC moved only {m.rg5:.1f}bp in the 5 min before (rule: under {QUIET_SKIP_BP:g}bp) -> sitting this one out")
+                    event("quiet_skip", f"{hm(m.o)[:5]} {m.rg5:.1f}bp")
+            elif now >= m.o + 5:
+                m.quiet = False                  # not enough price history (just started): trade as normal
+        bu, bd = m.book
+        okb = book_ok(m, now)
+        mid = (bu.bb + bu.ba) / 2.0 if okb else None
+        zone = okb and ZONE_LO <= mid <= ZONE_HI
+        in_time = m.o + START_S <= now < m.end - END_S
+        elapsed = (now - m.o) / LEN
+        guard = now < PX.pull_until or now - PX.t > FEED_STALE
+        mod = model_up(m, now)
+        fu = max(0.01, min(0.99, mod + m.bias)) if (mod is not None and m.bias_ok) else None
+        m.fair = fu
+        net = m.sh[0] - m.sh[1]
+        cancel = []
+        for s in (0, 1):
+            side, b = m.sides[s], m.book[s]
+            target, size = -1, SIZE
+            inv_ok = (net < CAP) if s == 0 else (-net < CAP)
+            deficit = (net < 0) if s == 0 else (net > 0)
+            entry_ok = in_time and zone and inv_ok and not guard and elapsed <= STOP_AT and not m.quiet and RUN.entries_ok and not STOP.is_set()
+            pair_ok = (not entry_ok) and deficit and in_time and zone and not guard and not STOP.is_set()
+            if (entry_ok or pair_ok) and fu is not None:
+                f = (fu if s == 0 else 1.0 - fu) * 100.0
+                target = min(int(math.floor(f - MARGIN_C + 1e-9)), b.ba - 1)
+                if target < 2 or target > 97:
+                    target = -1
+                if pair_ok:
+                    size = math.floor(min(SIZE, abs(net)) * 100) / 100.0
+                    if size < MIN_ORDER:
+                        target = -1          # what is left to pair is under Polymarket's minimum order
+            lv = side.live
+            if lv is not None and lv["state"] != "live":
+                side.live = lv = None        # it was filled or cancelled behind our back
+            if lv is not None and lv["matched"] >= lv["size"] - 1e-9:
+                lv["state"] = "gone"
+                side.live = lv = None
+            if lv is not None and lv["px"] == target:
+                continue
+            if lv is not None:
+                lv["state"] = "dying"
+                lv["t_cx"] = now
+                m.dying[lv["id"]] = now
+                cancel.append(lv)
+                side.live = None
+            if target > 0 and not side.posting and now >= side.next_try:
+                side.posting = True
+                ctx = (round(f, 2), mid, b.bb, b.ba, round(m.end - now, 1), net if s == 0 else -net)
+                POOL.submit(do_post, m, s, target, size, now, ctx)
+        for i, t0 in list(m.dying.items()):          # a cancel that never got an answer: ask again
+            if now - t0 > 1.0:
+                od = m.orders.get(i)
+                if od is not None and od not in cancel:
+                    m.dying[i] = now
+                    cancel.append(od)
+        if cancel:
+            POOL.submit(do_cancel, m, cancel, now)
+
+
+def bias_worker():
+    """the slow nudge of our fair price toward the market's own level: one step every 250 ms, exactly like the paper bot"""
+    while not STOP.is_set():
+        time.sleep(0.25)
+        now = time.time()
+        for m in list(MK.values()):
+            try:
+                with m.lock:
+                    if m.closed or now < m.o or now >= m.end:
+                        continue
+                    mod = model_up(m, now)
+                    if mod is None or not book_ok(m, now) or now < PX.pull_until:
+                        continue
+                    gap = (m.book[0].bb + m.book[0].ba) / 200.0 - mod
+                    if not m.bias_ok:
+                        m.bias, m.bias_ok = gap, True
+                    else:
+                        m.bias += 0.02 * (gap - m.bias)
+                    m.bias = max(-0.1, min(0.1, m.bias))
+            except Exception as e:
+                err("bias", e)
+
+
+def quote_worker():
+    while not STOP.is_set():
+        EV.wait(0.05)
+        EV.clear()
+        now = time.time()
+        for m in list(MK.values()):
+            try:
+                if now >= m.end:
+                    close_market(m)
+                elif now >= m.o:
+                    quote(m, now)
+            except Exception as e:
+                err("quote", e)
+        time.sleep(0.004)
+
+
+# ── market data ──────────────────────────────────────────────────────────────
+def cents(x):
+    return int(round(float(x) * 100))
+
+
+def on_market_msg(m, msg):
+    now = time.time()
+    et = msg.get("event_type")
+    if et == "book":
+        tok = str(msg.get("asset_id"))
+        if tok not in m.tok:
+            return
+        b = m.book[m.tok.index(tok)]
+        b.bids = {cents(x["price"]): float(x["size"]) for x in (msg.get("bids") or []) if float(x["size"]) > 0}
+        b.asks = {cents(x["price"]): float(x["size"]) for x in (msg.get("asks") or []) if float(x["size"]) > 0}
+        b.bb = max(b.bids) if b.bids else 0
+        b.ba = min(b.asks) if b.asks else 100
+        b.ts = now
+    elif et == "price_change":
+        for ch in msg.get("price_changes") or []:
+            tok = str(ch.get("asset_id"))
+            if tok not in m.tok:
+                continue
+            b = m.book[m.tok.index(tok)]
+            p, z = cents(ch["price"]), float(ch["size"])
+            lv = b.bids if str(ch.get("side", "")).upper() == "BUY" else b.asks
+            if z > 0:
+                lv[p] = z
+            else:
+                lv.pop(p, None)
+            b.bb = cents(ch["best_bid"]) if ch.get("best_bid") is not None else (max(b.bids) if b.bids else 0)
+            b.ba = cents(ch["best_ask"]) if ch.get("best_ask") is not None else (min(b.asks) if b.asks else 100)
+            if b.ba <= 0:
+                b.ba = 100
+            b.ts = now
+    elif et == "last_trade_price":
+        if not m.live:
+            sim_fill(m, msg)
+        return
+    else:
+        return
+    EV.set()
+
+
+def sim_fill(m, msg):
+    """dry run only: an order counts as filled when a real trade prints THROUGH its price (cautious, no queue model)"""
+    tok = str(msg.get("asset_id"))
+    if tok not in m.tok:
+        return
+    ti = m.tok.index(tok)
+    q, z = cents(msg["price"]), float(msg["size"])
+    sell = str(msg.get("side", "")).upper() == "SELL"
+    hit, x = (ti, q) if sell else (1 - ti, 100 - q)
+    with m.lock:
+        for od in list(m.orders.values()):
+            if od["side"] == hit and od["state"] in ("live", "dying") and od["px"] > x and od["matched"] < od["size"]:
+                apply_matched(m, od, od["matched"] + min(od["size"] - od["matched"], z), "sim")
+
+
+def market_ws(m):
+    sub = json.dumps({"assets_ids": list(m.tok), "type": "market"})
+    while not m.closed and not STOP.is_set():
+        try:
+            ws = websocket.create_connection(PM_WS, timeout=10)
+            ws.settimeout(4)
+            m.ws = ws
+            ws.send(sub)
+            last_ping = time.time()
+            while not m.closed and not STOP.is_set():
+                if time.time() - last_ping > 8:
+                    ws.send("PING")
+                    last_ping = time.time()
+                try:
+                    raw = ws.recv()
+                except websocket.WebSocketTimeoutException:
+                    continue
+                if not raw or raw[0] not in "{[":
+                    continue
+                data = json.loads(raw)
+                for msg in (data if isinstance(data, list) else [data]):
+                    if isinstance(msg, dict):
+                        on_market_msg(m, msg)
+        except Exception as e:
+            if not m.closed:
+                err("market_ws", e)
+        try:
+            ws.close()
+        except Exception:
+            pass
+        time.sleep(0.2)
+
+
+def user_ws():
+    """our own orders and fills, pushed by Polymarket"""
+    while not STOP.is_set():
+        try:
+            cr = clob().creds
+            ws = websocket.create_connection(USER_WS, timeout=10)
+            ws.settimeout(4)
+            ws.send(json.dumps({"auth": {"apiKey": cr.api_key, "secret": cr.api_secret, "passphrase": cr.api_passphrase}, "type": "user"}))
+            log.info("user websocket connected")
+            RUN.user_ws_t = time.time()
+            # anything that happened while we were not listening
+            for m in list(MK.values()):
+                for od in list(m.orders.values()):
+                    if od["state"] in ("live", "dying"):
+                        POOL.submit(sync_order, m, od)
+            last_ping = time.time()
+            while not STOP.is_set():
+                if time.time() - last_ping > 8:
+                    ws.send("PING")
+                    last_ping = time.time()
+                try:
+                    raw = ws.recv()
+                except websocket.WebSocketTimeoutException:
+                    continue
+                RUN.user_ws_t = time.time()
+                if not raw or raw[0] not in "{[":
+                    continue
+                data = json.loads(raw)
+                for msg in (data if isinstance(data, list) else [data]):
+                    if isinstance(msg, dict):
+                        try:
+                            on_user_msg(msg)
+                        except Exception as e:
+                            err("user_msg", e)
+        except Exception as e:
+            err("user_ws", e)
+        try:
+            ws.close()
+        except Exception:
+            pass
+        time.sleep(0.5)
+
+
+def on_user_msg(msg):
+    now = time.time()
+    et = msg.get("event_type")
+    if et == "order":
+        oid = str(msg.get("id"))
+        sm = float(msg.get("size_matched") or 0)
+        typ = str(msg.get("type", "")).upper()
+        with ST_LOCK:
+            hit = ORD.get(oid)
+            if hit is None:
+                if sm > 0:
+                    ORPHAN[oid] = (now, sm)
+                    if len(ORPHAN) > 2000:
+                        for k in [k for k, v in ORPHAN.items() if now - v[0] > 120]:
+                            ORPHAN.pop(k, None)
+                return
+        m, od = hit
+        if typ == "PLACEMENT" and od.get("t_ws") is None:
+            od["t_ws"] = now
+            RUN.ws_lat.append((now, now - od["t_dec"]))
+            db("update orders set t_ws=? where id=?", (now, oid))
+        if sm > 0:
+            apply_matched(m, od, sm, "ws")
+        if typ == "CANCELLATION":
+            with m.lock:
+                od["state"] = "gone"
+                m.dying.pop(oid, None)
+            EV.set()
+    elif et == "trade":
+        st = str(msg.get("status", "")).upper()
+        for mo in msg.get("maker_orders") or []:
+            oid = str(mo.get("order_id"))
+            with ST_LOCK:
+                hit = ORD.get(oid)
+            if hit is None:
+                continue
+            m, od = hit
+            if st == "FAILED":
+                event("trade-failed", f"a fill on order {oid[:12]} failed on-chain; re-checking the order")
+                tg(f"a fill failed on-chain (market {hm(m.o)}); re-checking that order")
+                POOL.submit(sync_order, m, od)
+
+
+# ── markets: find, close, settle ─────────────────────────────────────────────
+def window(now):
+    return int(now // LEN) * LEN
+
+
+def discover_worker():
+    tried = {}
+    while not STOP.is_set():
+        try:
+            now = time.time()
+            cur = window(now)
+            for o in ([cur, cur + LEN] if now - cur > LEN - 45 else [cur]):
+                if o in MK or now - tried.get(o, 0) < 4:
+                    continue
+                tried[o] = now
+                arr = requests.get(f"{GAMMA}/events", params={"slug": f"btc-updown-5m-{o}"}, timeout=8).json()
+                ev = arr[0] if isinstance(arr, list) and arr else {}
+                mk0 = (ev.get("markets") or [{}])[0]
+                toks = json.loads(mk0.get("clobTokenIds") or "[]")
+                if len(toks) != 2:
+                    continue
+                m = Mkt(o, mk0.get("conditionId"), str(toks[0]), str(toks[1]))
+                if m.live:
+                    try:                                  # sign a throwaway order (never sent) so the first real one is not slowed by look-ups
+                        from py_clob_client_v2 import OrderArgs, PartialCreateOrderOptions
+                        for t in m.tok:
+                            clob().create_order(OrderArgs(token_id=t, price=0.5, size=MIN_ORDER, side="BUY"), PartialCreateOrderOptions(tick_size="0.01", neg_risk=False))
+                    except Exception as e:
+                        err("warm", e)
+                MK[o] = m
+                threading.Thread(target=market_ws, args=(m,), daemon=True).start()
+                db("insert or ignore into markets(o,cond,live) values(?,?,?)", (o, m.cond, int(m.live)))
+            if len(tried) > 500:
+                tried.clear()
+        except Exception as e:
+            err("discover", e)
+        time.sleep(1)
+
+
+def close_market(m):
+    with m.lock:
+        if m.closed:
+            return
+        m.closed = True
+        left = [od for od in m.orders.values() if od["state"] in ("live", "dying")]
+    MK.pop(m.o, None)
+    if left and m.live:                                   # should be none (quotes stop 60 s before the end), but make sure
+        POOL.submit(do_cancel, m, left, time.time())
+    try:
+        if m.ws:
+            m.ws.close()
+    except Exception:
+        pass
+    PENDING.append({"m": m, "tries": 0, "next": time.time() + 75})
+
+
+def settle_worker():
+    while not STOP.is_set():
+        time.sleep(5)
+        now = time.time()
+        for p in list(PENDING):
+            if now < p["next"]:
+                continue
+            m = p["m"]
+            p["tries"] += 1
+            p["next"] = now + (20 if p["tries"] < 12 else 300)
+            if m.fills == 0 and not m.orders:
+                PENDING.remove(p)
+                continue
+            if p["tries"] == 1 and m.live:                # one last authoritative check of any order we never saw end
+                for od in [x for x in m.orders.values() if x["state"] in ("live", "dying")]:
+                    sync_order(m, od)
+            try:
+                arr = requests.get(f"{GAMMA}/events", params={"slug": f"btc-updown-5m-{m.o}"}, timeout=8).json()
+                op = [float(x) for x in json.loads(((arr[0].get("markets") or [{}])[0]).get("outcomePrices") or "[]")]
+                meta = arr[0].get("eventMetadata") or {}
+            except Exception as e:
+                err("settle", e)
+                continue
+            if len(op) != 2 or max(op) < 0.99:
+                if p["tries"] > 40:
+                    PENDING.remove(p)
+                    event("unresolved", f"market {hm(m.o)} never showed a result; position Up {m.sh[0]:.2f} Down {m.sh[1]:.2f}")
+                continue
+            PENDING.remove(p)
+            up = op[0] > op[1]
+            pnl = (m.sh[0] if up else m.sh[1]) - m.cost[0] - m.cost[1]
+            d = day_of(m.end)
+            db("insert or replace into markets values(?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (m.o, m.cond, int(m.live), m.sh[0], m.cost[0], m.sh[1], m.cost[1], "UP" if up else "DN", pnl, d, now,
+                                                                                    m.kt, meta.get("priceToBeat"), meta.get("finalPrice")))
+            with ST_LOCK:
+                for i in m.orders:
+                    ORD.pop(i, None)
+            if m.sh[0] + m.sh[1] > 0:
+                roll_day(now)
+                if d == RUN.day:
+                    RUN.day_pnl += pnl
+                    RUN.day_mk += 1
+                log.info(f"SETTLED {hm(m.o)} {'UP' if up else 'DOWN'} | Up {m.sh[0]:.2f} sh ${m.cost[0]:.2f}, Down {m.sh[1]:.2f} sh ${m.cost[1]:.2f} | "
+                         f"pairs {min(m.sh):.2f} | result {pnl:+.2f} | today {RUN.day_pnl:+.2f} over {RUN.day_mk} markets{'' if m.live else ' (DRY RUN)'}")
+
+
+def roll_day(now):
+    d = day_of(now)
+    if d != RUN.day:
+        summary("end of day")
+        RUN.day, RUN.day_pnl, RUN.day_mk, RUN.day_fills = d, 0.0, 0, 0
+        db("delete from orders where matched=0 and t_dec<?", (now - 14 * 86400,))     # keep the database small: unfilled orders older than 2 weeks
+
+
+# ── watchdogs ────────────────────────────────────────────────────────────────
+def control_worker():
+    while not STOP.is_set():
+        try:
+            now = time.time()
+            roll_day(now)
+            if LIVE and now - RUN.bal_t > 60:
+                try:
+                    RUN.bal, RUN.bal_t = balance(), now
+                except Exception as e:
+                    err("balance", e)
+                    RUN.bal_t = now - 30
+            why = ""
+            if RUN.day_pnl <= -DAILY_LOSS_LIMIT:
+                why = f"daily loss limit reached ({RUN.day_pnl:+.2f})"
+                if RUN.loss_alerted != RUN.day:
+                    RUN.loss_alerted = RUN.day
+                    event("loss-limit", why)
+                    tg(why + " - no new entries until tomorrow (open positions are still paired off)")
+            elif LIVE and RUN.bal is not None and RUN.bal < MIN_BALANCE:
+                why = f"balance ${RUN.bal:.2f} is under the ${MIN_BALANCE:.0f} minimum"
+            elif now < RUN.pause_until:
+                why = RUN.why if RUN.why.startswith("paused") else "paused"
+            else:
+                recent = [x[1] for x in RUN.post_lat if now - x[0] < 120][-10:]
+                if len(recent) >= 10 and med(recent) > LAT_STOP:
+                    RUN.pause_until = now + 60
+                    why = f"paused 60s: orders are slow (median {med(recent):.2f}s)"
+                    event("slow", why)
+                    tg(why)
+                elif RUN.consec_err >= 5:
+                    RUN.pause_until = now + 60
+                    RUN.consec_err = 0
+                    why = "paused 60s: 5 orders in a row failed"
+                    event("errors", why)
+                    tg(why)
+            if why != RUN.why:
+                log.info(f"entries {'ON' if not why else 'OFF: ' + why}")
+            RUN.why, RUN.entries_ok = why, not why
+        except Exception as e:
+            err("control", e)
+        time.sleep(2)
+
+
+def heartbeat_worker():
+    """Polymarket's dead-man switch: while these keep arriving our orders stay; if they stop, Polymarket cancels them."""
+    hb = ""
+    while not STOP.is_set():
+        t0 = time.time()
+        try:
+            r = clob().post_heartbeat(hb) or {}
+            hb = str(r.get("heartbeat_id") or hb)
+            RUN.hb_ok += 1
+        except Exception as e:
+            RUN.hb_fail += 1
+            m = getattr(e, "error_msg", None)
+            new = m.get("heartbeat_id") if isinstance(m, dict) else None
+            if new:
+                hb = str(new)
+                continue                           # we were told the right id: send again straight away
+            err("heartbeat", e)
+            if "invalid" in api_error_text(e).lower():
+                hb = ""
+        time.sleep(max(0.5, 5.0 - (time.time() - t0)))
+
+
+def keepwarm_worker():
+    """a tiny request every few seconds so the connection to Polymarket never goes cold (a cold one costs 1-4 s on the next order)"""
+    while not STOP.is_set():
+        time.sleep(4)
+        try:
+            clob().get_ok()
+        except Exception as e:
+            err("keepwarm", e)
+
+
+def lat_line():
+    now = time.time()
+    p = [x[1] for x in RUN.post_lat if now - x[0] < 1800]
+    sg = [x[2] for x in RUN.post_lat if now - x[0] < 1800]
+    c = [x[1] for x in RUN.cx_lat if now - x[0] < 1800]
+    w = [x[1] for x in RUN.ws_lat if now - x[0] < 1800]
+    f = lambda xs: f"{med(xs) * 1000:.0f}/{pct(xs, 0.9) * 1000:.0f}ms" if xs else "-"
+    return f"order {f(p)} (of which our own work {f(sg)}), cancel {f(c)}, seen on websocket {f(w)} [median/90th pct, last 30 min, n={len(p)}]"
+
+
+def summary(title="status"):
+    mode = "LIVE" if LIVE else "DRY RUN"
+    cur = MK.get(window(time.time()))
+    pos = f" | open market: Up {cur.sh[0]:.2f} / Down {cur.sh[1]:.2f}" if cur else ""
+    s = (f"{title} [{mode}] today {RUN.day_pnl:+.2f} over {RUN.day_mk} markets, {RUN.day_fills} fills{pos} | "
+         f"balance {('$%.2f' % RUN.bal) if RUN.bal is not None else 'n/a'} | entries {'on' if RUN.entries_ok else 'OFF (' + RUN.why + ')'} | "
+         f"orders ok {RUN.post_ok}, rejected (price moved) {RUN.post_rej}, failed {RUN.post_err}, cancels {RUN.cancels} | speed: {lat_line()}")
+    log.info("REPORT " + s)
+    return s
+
+
+def report_worker():
+    last_tg = time.time()
+    while not STOP.is_set():
+        time.sleep(600)
+        try:
+            s = summary()
+            log.info(f"REPORT feeds: binance {PX.msgs} msgs, {PX.jumps} guard pulls, vol {PX.sig * math.sqrt(31536000) * 100:.0f}%/yr | heartbeat ok {RUN.hb_ok} fail {RUN.hb_fail} | pending results {len(PENDING)}")
+            if TG_SUMMARY_MIN > 0 and time.time() - last_tg >= TG_SUMMARY_MIN * 60:
+                last_tg = time.time()
+                tg(s)
+        except Exception as e:
+            err("report", e)
+
+
+# ── start / stop ─────────────────────────────────────────────────────────────
+def cancel_everything(reason):
+    """cancel every order this process placed that may still be open (used on shutdown)"""
+    try:
+        ids = []
+        for m in list(MK.values()) + [p["m"] for p in PENDING]:
+            if not m.live:
+                continue
+            with m.lock:
+                ids += [od["id"] for od in m.orders.values() if od["state"] in ("live", "dying")]
+        if ids:
+            r = clob().cancel_orders(ids)
+            log.info(f"{reason}: cancelled {len((r or {}).get('canceled') or [])} of {len(ids)} open orders")
+        else:
+            log.info(f"{reason}: no open orders")
+    except Exception as e:
+        err("cancel_everything", e)
+
+
+def on_term(sig, frm):
+    if STOP.is_set():
+        return
+    STOP.set()
+    EV.set()
+    log.info("stopping: cancelling open orders")
+    if LIVE:
+        time.sleep(0.3)                      # let any order that is on its way get its answer, so we know its id
+        cancel_everything("shutdown")
+        time.sleep(0.3)
+        cancel_everything("shutdown (second pass)")
+    try:
+        DBQ.put(("insert into events values(?,?,?)", (time.time(), "stop", "")))
+        time.sleep(1.5)
+    except Exception:
+        pass
+    os._exit(0)
+
+
+def startup_checks():
+    global LIVE
+    try:
+        g = requests.get("https://polymarket.com/api/geoblock", timeout=10).json()
+        RUN.blocked = bool(g.get("blocked"))
+        log.info(f"geoblock check (Polymarket's website rule for this server's location): blocked={g.get('blocked')} country={g.get('country')} region={g.get('region')}")
+    except Exception as e:
+        err("geoblock", e)
+    if not LIVE:
+        log.info("DRY RUN: no real orders. Set LIVE_ENABLED=on to trade.")
+        return
+    try:
+        c = clob()
+        RUN.bal, RUN.bal_t = balance(), time.time()
+        log.info(f"cash balance ${RUN.bal:.2f}")
+        # orders a previous run may have left in the market that is open right now
+        try:
+            o = window(time.time())
+            arr = requests.get(f"{GAMMA}/events", params={"slug": f"btc-updown-5m-{o}"}, timeout=8).json()
+            mk0 = (arr[0].get("markets") or [{}])[0] if arr else {}
+            cond = mk0.get("conditionId")
+            toks = json.loads(mk0.get("clobTokenIds") or "[]")
+            if cond:
+                from py_clob_client_v2 import OrderMarketCancelParams
+                r = c.cancel_market_orders(OrderMarketCancelParams(market=cond)) or {}
+                n = len(r.get("canceled") or [])
+                if n:
+                    log.info(f"cancelled {n} orders left over in the current market")
+        except Exception as e:
+            err("startup-cancel", e)
+            toks = []
+        if SPEED_TEST and len(toks) == 2:
+            p, x = speed_test(str(toks[0]))
+            msg = f"speed test with real (far-away, cancelled) orders: placing an order takes {p * 1000:.0f} ms, cancelling {x * 1000:.0f} ms"
+            event("speed-test", msg)
+            tg(msg)
+    except Exception as e:
+        LIVE = False
+        event("no-trading", f"could not connect for trading ({api_error_text(e)}); running as DRY RUN")
+        tg(f"could not connect to Polymarket for trading: {api_error_text(e)} - running as dry run")
+
+
+def speed_test(tok):
+    """three tiny real orders far from the market (5 shares at 1c, post-only), each cancelled at once: proves the keys work and measures real speed"""
+    from py_clob_client_v2 import OrderArgs, OrderType, PartialCreateOrderOptions
+    import py_clob_client_v2.client as cm
+    c = clob()
+    posts, cxs = [], []
+    for i in range(3):
+        t0 = time.time()
+        order = c.create_order(OrderArgs(token_id=tok, price=0.01, size=MIN_ORDER, side="BUY"), PartialCreateOrderOptions(tick_size="0.01", neg_risk=False))
+        owner = c.creds.api_key or ""
+        payload = (cm.order_to_json_v2(order, owner, OrderType.GTC, True, False) if cm._is_v2_order(order) else cm.order_to_json_v1(order, owner, OrderType.GTC, True, False))
+        ser = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
+        headers = c._l2_headers("POST", cm.POST_ORDER, body=payload, serialized_body=ser)
+        r = c._post(f"{c.host}{cm.POST_ORDER}", headers=headers, data=ser) or {}
+        t1 = time.time()
+        if not (isinstance(r, dict) and r.get("success") and r.get("orderID")):
+            raise RuntimeError(f"test order was not accepted: {str(r)[:200]}")
+        x = c.cancel_orders([r["orderID"]]) or {}
+        t2 = time.time()
+        if r["orderID"] not in (x.get("canceled") or []):
+            log.warning(f"speed test: cancel answer was {str(x)[:200]}")
+        if i > 0:                                  # the first one also pays for look-ups; it is not typical
+            posts.append(t1 - t0)
+            cxs.append(t2 - t1)
+        time.sleep(0.3)
+    return med(posts), med(cxs)
+
+
+def main():
+    signal.signal(signal.SIGTERM, on_term)
+    signal.signal(signal.SIGINT, on_term)
+    threading.Thread(target=db_worker, daemon=True).start()
+    log.info(f"MM-LIVE v{VERSION} starting | {'LIVE' if LIVE else 'DRY RUN'} | {SIZE:g} shares per order, cap {CAP:g} | daily loss limit ${DAILY_LOSS_LIMIT:g} | min balance ${MIN_BALANCE:g}")
+    startup_checks()
+    for row in db_query("select coalesce(sum(pnl),0), count(*) from markets where day=? and pnl is not null and live=? and (up_sh+dn_sh)>0", (RUN.day, int(LIVE))):
+        RUN.day_pnl, RUN.day_mk = float(row[0] or 0), int(row[1] or 0)       # carry today's result over a restart
+    workers = [binance_worker, vol_worker, bias_worker, quote_worker, discover_worker, settle_worker, control_worker, report_worker]
+    if LIVE:
+        workers += [user_ws, keepwarm_worker] + ([heartbeat_worker] if HEARTBEAT else [])
+    for w in workers:
+        threading.Thread(target=w, daemon=True, name=w.__name__).start()
+    event("start", f"v{VERSION} {'LIVE' if LIVE else 'DRY RUN'} size {SIZE:g} cap {CAP:g}")
+    tg(f"started v{VERSION} [{'LIVE' if LIVE else 'DRY RUN'}] {SIZE:g} shares per order, cap {CAP:g}, daily loss limit ${DAILY_LOSS_LIMIT:g}. "
+       f"It needs about 3 minutes of prices before its first quote.")
+    while not STOP.is_set():
+        time.sleep(1)
 
 
 if __name__ == "__main__":
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
-    run(Config(), float(os.environ.get("RUN_SECS", 0)))
+    main()

@@ -1,4 +1,3 @@
 requests==2.31.0
-py-clob-client-v2
+py-clob-client-v2==1.2.2
 websocket-client==1.7.0
-
