@@ -1,4 +1,4 @@
-# MM-LIVE v1.1 — BTC 5-minute market maker (pair-only + settlement fix)
+# MM-LIVE v1.2 — BTC 5-minute market maker (pair-only + settlement fix)
 
 Real-order version of the paper bot's `B5 f40 po .5s tw` (with the quiet-market skip, `q10`). The bot is `bot_live.py`.
 
@@ -50,17 +50,19 @@ Set `LIVE_ENABLED=off` (or remove the service). On shutdown it cancels its open 
 - Post-only orders: it never pays a taker fee.
 - Everything is recorded in the database: `orders` (with timings), `fills`, `markets` (result per market), `events`.
 
-## Telegram commands (v1.1)
-Only messages from `TELEGRAM_CHAT_ID` are obeyed. `LIVE_ENABLED` in Railway stays the master switch.
+## Telegram commands (v1.2)
+Only messages from `TELEGRAM_CHAT_ID` are obeyed. `LIVE_ENABLED` in Railway stays the master switch: Telegram can never turn real orders on by itself.
 
 | Command | What it does |
 |---|---|
-| `/status` | today's result, open market, balance, order speed, both switches |
-| `/pause` | no new entries; what is already held is still paired off |
-| `/resume` | continue after `/pause` |
-| `/live off` | cancel every open order and place none (shares already bought are held to the result) |
-| `/live on` | trade again (real orders only if `LIVE_ENABLED=on` in Railway) |
+| `/status` | today's result, open market, balance, order speed, the switches |
+| `/live off` | no real orders: open real orders are cancelled, the bot keeps trading **on paper** from the next market |
+| `/live on` | real orders again from the next market (only if `LIVE_ENABLED=on` in Railway) |
 | `/live` | show the switches |
+| `/pause` | no new entries (what is already held is still paired off) |
+| `/resume` | continue after `/pause` |
+| `/stop` | stop everything, paper included |
+| `/start` | continue after `/stop` |
 
-The pause / off state is saved next to the database, so it survives a restart.
+The switches are saved next to the database, so they survive a restart.
 MM-LIVE needs its **own** Telegram bot token: two bots listening on one token steal each other's commands.

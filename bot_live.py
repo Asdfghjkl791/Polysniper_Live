@@ -45,7 +45,7 @@ from zoneinfo import ZoneInfo
 import requests
 import websocket
 
-VERSION = "1.1"
+VERSION = "1.2"
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s", stream=sys.stdout)
 log = logging.getLogger("mm")
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -323,7 +323,7 @@ class Mkt:
         self.lock = threading.RLock()
         self.closed = False
         self.ws = None
-        self.live = LIVE
+        self.live = LIVE and RUN.live_on     # set when the market is opened: /live on|off takes effect from the next market
         self.fills = 0
 
 
@@ -340,7 +340,10 @@ class RUN:
     why = "starting"
     pause_until = 0.0
     manual_pause = False             # Telegram /pause: no new entries (positions are still paired off)
-    halt = False                     # Telegram /live off: no orders at all
+    halt = False                     # Telegram /stop: no orders at all, paper included
+    live_on = True                   # Telegram /live off: no REAL orders; the bot keeps trading on paper (dry run)
+    paper_pnl = 0.0                  # paper results while real orders are off (live bot only)
+    paper_mk = 0
     bal = None
     bal_t = 0.0
     day = day_of(time.time())
@@ -562,8 +565,8 @@ def quote(m, now):
             target, size = -1, SIZE
             inv_ok = (net < CAP) if s == 0 else (-net < CAP)
             deficit = (net < 0) if s == 0 else (net > 0)
-            entry_ok = in_time and zone and inv_ok and not guard and elapsed <= STOP_AT and not m.quiet and RUN.entries_ok and not RUN.halt and not RUN.manual_pause and not STOP.is_set()
-            pair_ok = (not entry_ok) and deficit and in_time and zone and not guard and not RUN.halt and not STOP.is_set()
+            entry_ok = in_time and zone and inv_ok and not guard and elapsed <= STOP_AT and not m.quiet and RUN.entries_ok and not RUN.halt and not RUN.manual_pause and not (m.live and not RUN.live_on) and not STOP.is_set()
+            pair_ok = (not entry_ok) and deficit and in_time and zone and not guard and not RUN.halt and not (m.live and not RUN.live_on) and not STOP.is_set()
             if (entry_ok or pair_ok) and fu is not None:
                 f = (fu if s == 0 else 1.0 - fu) * 100.0
                 target = min(int(math.floor(f - MARGIN_C + 1e-9)), b.ba - 1)
@@ -913,9 +916,12 @@ def settle_worker():
                     ORD.pop(i, None)
             if m.sh[0] + m.sh[1] > 0:
                 roll_day(now)
-                if d == RUN.day:
+                if d == RUN.day and m.live == LIVE:
                     RUN.day_pnl += pnl
                     RUN.day_mk += 1
+                elif d == RUN.day:                                # paper market inside a live bot (real orders switched off)
+                    RUN.paper_pnl += pnl
+                    RUN.paper_mk += 1
                 log.info(f"SETTLED {hm(m.o)} {'UP' if up else 'DOWN'} | Up {m.sh[0]:.2f} sh ${m.cost[0]:.2f}, Down {m.sh[1]:.2f} sh ${m.cost[1]:.2f} | "
                          f"pairs {min(m.sh):.2f} | result {pnl:+.2f} | today {RUN.day_pnl:+.2f} over {RUN.day_mk} markets{'' if m.live else ' (DRY RUN)'}")
 
@@ -942,7 +948,7 @@ def control_worker():
                     RUN.bal_t = now - 30
             why = ""
             if RUN.halt:
-                why = "switched off from Telegram (/live on to switch back)"
+                why = "stopped from Telegram (/start to continue)"
             elif RUN.manual_pause:
                 why = "paused from Telegram (/resume to continue)"
             elif RUN.day_pnl <= -DAILY_LOSS_LIMIT:
@@ -1047,17 +1053,18 @@ def report_worker():
 # Only messages from TELEGRAM_CHAT_ID are obeyed. LIVE_ENABLED in Railway stays the master switch: Telegram can stop and
 # restart trading, but it cannot turn real orders on for a bot that was started as a dry run.
 STATE_PATH = os.path.join(os.path.dirname(DB_PATH) or ".", "mm_live_state.json")
-HELP = ("commands:\n/status - where things stand\n/pause - no new entries (what is already held is still paired off)\n/resume - continue after /pause\n"
-        "/live off - cancel every order and place none\n/live on - trade again\n/live - show the switch\n/help")
+HELP = ("commands:\n/status - where things stand\n/live off - no real orders; keeps trading on paper\n/live on - real orders again (only if LIVE_ENABLED=on in Railway)\n"
+        "/live - show the switches\n/pause - no new entries (what is held is still paired off)\n/resume - continue after /pause\n"
+        "/stop - stop everything, paper included\n/start - continue after /stop\n/help")
 
 
 def load_state():
     try:
         with open(STATE_PATH) as f:
             j = json.load(f)
-        RUN.manual_pause, RUN.halt = bool(j.get("paused")), bool(j.get("halt"))
-        if RUN.manual_pause or RUN.halt:
-            log.info(f"kept from before the restart: {'switched OFF' if RUN.halt else 'paused'} (Telegram)")
+        RUN.manual_pause, RUN.halt, RUN.live_on = bool(j.get("paused")), bool(j.get("stop")), bool(j.get("live_on", True))
+        if RUN.manual_pause or RUN.halt or not RUN.live_on:
+            log.info(f"kept from before the restart (Telegram): {'stopped' if RUN.halt else ''} {'paused' if RUN.manual_pause else ''} {'' if RUN.live_on else 'real orders off (paper only)'}")
     except Exception:
         pass
 
@@ -1065,15 +1072,19 @@ def load_state():
 def save_state():
     try:
         with open(STATE_PATH, "w") as f:
-            json.dump({"paused": RUN.manual_pause, "halt": RUN.halt, "t": time.time()}, f)
+            json.dump({"paused": RUN.manual_pause, "stop": RUN.halt, "live_on": RUN.live_on, "t": time.time()}, f)
     except Exception as e:
         err("state", e)
 
 
 def switch_line():
-    master = "LIVE (real orders)" if LIVE else "DRY RUN (LIVE_ENABLED is off in Railway: no real orders whatever is sent here)"
-    sw = "OFF - no orders" if RUN.halt else ("PAUSED - no new entries" if RUN.manual_pause else "ON")
-    return f"Railway: {master} | Telegram switch: {sw}"
+    if not LIVE:
+        real = "real orders OFF (LIVE_ENABLED is off in Railway) - paper only"
+    else:
+        real = "real orders ON" if RUN.live_on else "real orders OFF (/live off) - paper only"
+    st = "STOPPED (/start)" if RUN.halt else ("PAUSED (/resume)" if RUN.manual_pause else "running")
+    pp = f" | paper today {RUN.paper_pnl:+.2f} over {RUN.paper_mk} markets" if LIVE and RUN.paper_mk else ""
+    return f"{real} | {st}{pp}"
 
 
 def handle_cmd(text):
@@ -1086,16 +1097,29 @@ def handle_cmd(text):
         tg("paused: no new entries. What is already held is still paired off. /resume to continue.")
     elif cmd == "/resume":
         RUN.manual_pause = False; save_state(); EV.set(); event("tg-resume")
-        tg("resumed." + (" (still switched off: send /live on)" if RUN.halt else ""))
+        tg("resumed." + (" (still stopped: send /start)" if RUN.halt else ""))
     elif cmd == "/live" and arg == "off":
-        RUN.halt = True; save_state(); EV.set(); event("tg-live-off")
+        RUN.live_on = False; save_state(); EV.set(); event("tg-live-off")
         if LIVE:
             time.sleep(1.0)
             cancel_everything("telegram /live off")
-        tg("switched OFF: every open order is cancelled and none will be placed. Shares already bought are held to the result. /live on to trade again.")
+            tg("real orders OFF: every open real order is cancelled. Real shares already bought are held to the result. "
+               "The bot keeps trading on paper from the next market. /live on for real orders again.")
+        else:
+            tg("real orders were already off (LIVE_ENABLED is off in Railway). Paper trading keeps going.")
     elif cmd == "/live" and arg == "on":
-        RUN.halt = False; RUN.manual_pause = False; save_state(); EV.set(); event("tg-live-on")
-        tg("switched ON. " + ("Real orders from the next quote." if LIVE else "But this bot was started as a DRY RUN: set LIVE_ENABLED=on in Railway for real orders."))
+        RUN.live_on = True; save_state(); EV.set(); event("tg-live-on")
+        tg(("real orders ON from the next market." if LIVE else "noted, but LIVE_ENABLED is off in Railway, so it stays on paper. Set LIVE_ENABLED=on there for real orders.")
+           + (" (still stopped: send /start)" if RUN.halt else "") + (" (still paused: send /resume)" if RUN.manual_pause else ""))
+    elif cmd == "/stop":
+        RUN.halt = True; save_state(); EV.set(); event("tg-stop")
+        if LIVE:
+            time.sleep(1.0)
+            cancel_everything("telegram /stop")
+        tg("STOPPED: no orders at all, paper included. Shares already held are kept to the result. /start to continue.")
+    elif cmd == "/start" and RUN.halt:
+        RUN.halt = False; save_state(); EV.set(); event("tg-start")
+        tg("started again. " + switch_line())
     elif cmd == "/live":
         tg(switch_line())
     elif cmd in ("/help", "/start"):
