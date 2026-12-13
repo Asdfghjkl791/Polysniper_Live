@@ -45,7 +45,7 @@ from zoneinfo import ZoneInfo
 import requests
 import websocket
 
-VERSION = "1.7"
+VERSION = "1.8"
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s", stream=sys.stdout)
 log = logging.getLogger("mm")
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -282,6 +282,23 @@ def balance():
     return float(r.get("balance", 0)) / 1e6
 
 
+def is_v2_id(token):
+    """Polymarket's new-protocol outcome id (same test as the COMBO bot): top byte 1-3, bits 40-103 empty"""
+    try:
+        n = int(token)
+    except (TypeError, ValueError):
+        return False
+    return (n >> 248) in (1, 2, 3) and ((n >> 40) & ((1 << 64) - 1)) == 0
+
+
+def oargs(token, **kw):
+    """order details: new-protocol markets are signed for the new exchange (position_id), old ones with token_id - as in COMBO"""
+    from py_clob_client_v2 import OrderArgs
+    if is_v2_id(token):
+        return OrderArgs(position_id=str(token), **kw)
+    return OrderArgs(token_id=str(token), **kw)
+
+
 def api_error_text(e):
     m = getattr(e, "error_msg", None)
     if isinstance(m, dict):
@@ -417,7 +434,7 @@ def do_post(m, s, px, size, t_dec, ctx):
             from py_clob_client_v2 import OrderArgs, OrderType, PartialCreateOrderOptions
             import py_clob_client_v2.client as cm
             c = clob()
-            order = c.create_order(OrderArgs(token_id=m.tok[s], price=px / 100.0, size=size, side="BUY"),
+            order = c.create_order(oargs(m.tok[s], price=px / 100.0, size=size, side="BUY"),
                                    PartialCreateOrderOptions(tick_size="0.01", neg_risk=False))
             owner = c.creds.api_key or ""
             payload = (cm.order_to_json_v2(order, owner, OrderType.GTC, True, False) if cm._is_v2_order(order)
@@ -849,7 +866,7 @@ def discover_worker():
                     try:                                  # sign a throwaway order (never sent) so the first real one is not slowed by look-ups
                         from py_clob_client_v2 import OrderArgs, PartialCreateOrderOptions
                         for t in m.tok:
-                            clob().create_order(OrderArgs(token_id=t, price=0.5, size=MIN_ORDER, side="BUY"), PartialCreateOrderOptions(tick_size="0.01", neg_risk=False))
+                            clob().create_order(oargs(t, price=0.5, size=MIN_ORDER, side="BUY"), PartialCreateOrderOptions(tick_size="0.01", neg_risk=False))
                     except Exception as e:
                         err("warm", e)
                 MK[o] = m
@@ -1142,7 +1159,7 @@ def diag_text():
                 from py_clob_client_v2 import OrderArgs, PartialCreateOrderOptions
                 import py_clob_client_v2.client as cm
                 t1 = time.time()
-                o = c.create_order(OrderArgs(token_id=cur.tok[0], price=0.01, size=MIN_ORDER, side="BUY"), PartialCreateOrderOptions(tick_size="0.01", neg_risk=False))
+                o = c.create_order(oargs(cur.tok[0], price=0.01, size=MIN_ORDER, side="BUY"), PartialCreateOrderOptions(tick_size="0.01", neg_risk=False))
                 L.append(f"6 order signing: OK, {'v2' if cm._is_v2_order(o) else 'v1'} order signed locally in {(time.time() - t1) * 1000:.0f} ms (NOT sent)")
             else:
                 L.append("6 order signing: skipped (no market open yet)")
@@ -1321,7 +1338,7 @@ def speed_test(tok):
     posts, cxs = [], []
     for i in range(3):
         t0 = time.time()
-        order = c.create_order(OrderArgs(token_id=tok, price=0.01, size=MIN_ORDER, side="BUY"), PartialCreateOrderOptions(tick_size="0.01", neg_risk=False))
+        order = c.create_order(oargs(tok, price=0.01, size=MIN_ORDER, side="BUY"), PartialCreateOrderOptions(tick_size="0.01", neg_risk=False))
         owner = c.creds.api_key or ""
         payload = (cm.order_to_json_v2(order, owner, OrderType.GTC, True, False) if cm._is_v2_order(order) else cm.order_to_json_v1(order, owner, OrderType.GTC, True, False))
         ser = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
