@@ -38,6 +38,7 @@ Railway variables (same names as the 50secmaker bot where they overlap)
     DB_PATH              /data/mm_live.db  (put it on a volume)
     FILL_PAUSE           0      seconds; after a fill, no NEW entry on that side for this long (0 = off; pairing off is never blocked)
     PAPER_TOO            off    while real orders are on, also run a paper bot in the same markets; Telegram /paper on|off changes it
+    CONNECTIONS          8      connections kept open to Polymarket, one per request in flight (0 = the library's single shared one)
     REPRICE              1      move a resting order only when the price it wants is this many cents away; Telegram /reprice changes it
     MAX_SHARES           50     the most Telegram /size allows
     BEHIND_BID           0      1 = never be the best bid (bid 1c under everyone else's best); Telegram /behind changes it
@@ -51,7 +52,7 @@ from zoneinfo import ZoneInfo
 import requests
 import websocket
 
-VERSION = "3.1"
+VERSION = "3.2"
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s", stream=sys.stdout)
 log = logging.getLogger("mm")
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -357,16 +358,118 @@ _clob = None
 _clob_lock = threading.Lock()
 
 
-def widen_timeout():
-    """the Polymarket library gives up on a request after 5 s; a slow moment then loses the answer (and at start turned real orders off)"""
-    try:
+class ConnPool:
+    """Every request to Polymarket gets a connection of its own for as long as it is in flight.
+    The library shares ONE connection between all threads; an order's answer can then sit behind another request's.
+    Here a request takes the most recently used idle connection (the warmest) and gives it back when it is answered;
+    if none is idle a new one is opened. A background thread keeps every idle connection open and warm."""
+
+    def __init__(self, size):
+        self.size = size
+        self.idle = deque()                  # right end = used most recently
+        self.lock = threading.Lock()
+        self.made = 0
+        self.busy = 0
+        self.peak = 0
+
+    def _new(self):
         import httpx
+        self.made += 1
+        return httpx.Client(http2=True, timeout=httpx.Timeout(15.0, connect=5.0))
+
+    def _take(self, coldest=False):
+        with self.lock:
+            c = (self.idle.popleft() if coldest else self.idle.pop()) if self.idle else None
+            self.busy += 1
+            self.peak = max(self.peak, self.busy)
+        return c
+
+    def _give(self, c, front=False):
+        with self.lock:
+            self.busy -= 1
+            if c is not None:
+                (self.idle.appendleft if front else self.idle.append)(c)
+
+    def request(self, **kw):                 # what the Polymarket library calls
+        c = self._take()
+        fresh = c is None
+        if fresh:
+            c = self._new()
+        try:
+            return c.request(**kw)
+        except Exception:
+            try:
+                c.close()
+            except Exception:
+                pass
+            c = None                         # a connection that failed is not reused
+            raise
+        finally:
+            self._give(c)
+
+    def fill(self):
+        """open connections until `size` are idle, each warmed with one small request"""
+        while True:
+            with self.lock:
+                if len(self.idle) + self.busy >= self.size:
+                    return
+                self.busy += 1
+            c = None
+            try:
+                c = self._new()
+                c.get(f"{CLOB_BASE}/ok")
+            except Exception as e:
+                err("pool-fill", e)
+                c = None
+            self._give(c, front=True)
+            if c is None:
+                return
+
+    def warm_one(self):
+        """a small request on the idle connection that has waited longest; returns how long it took (None if none idle)"""
+        c = self._take(coldest=True)
+        if c is None:
+            self._give(None)
+            return None
+        t0 = time.time()
+        try:
+            c.get(f"{CLOB_BASE}/ok")
+            dt_ = time.time() - t0
+        except Exception:
+            try:
+                c.close()
+            except Exception:
+                pass
+            self._give(None)
+            return None
+        self._give(c, front=True)            # stays the "coldest": requests keep using the hottest ones
+        return dt_
+
+    def reset(self):
+        with self.lock:
+            old = list(self.idle)
+            self.idle.clear()
+        for c in old:
+            threading.Timer(15, c.close).start()
+        self.fill()
+
+
+CONNS = ConnPool(int(envf("CONNECTIONS", 8)))
+
+
+def widen_timeout():
+    """install the connection pool into the Polymarket library (it also waits 15 s for a slow answer, not the library's 5 s)"""
+    try:
         import py_clob_client_v2.http_helpers.helpers as hh
-        if not getattr(hh, "_mm_timeout", False):
-            hh._http_client = httpx.Client(http2=True, timeout=httpx.Timeout(15.0, connect=5.0))
-            hh._mm_timeout = True
+        if not getattr(hh, "_mm_pool", False):
+            if CONNS.size > 0:
+                hh._http_client = CONNS
+            else:                            # CONNECTIONS=0: the library's own single shared connection, as before
+                import httpx
+                hh._http_client = httpx.Client(http2=True, timeout=httpx.Timeout(15.0, connect=5.0))
+            hh._mm_pool = True
     except Exception as e:
-        err("timeout", e)
+        err("pool", e)
 
 
 def clob():
@@ -462,6 +565,7 @@ class Mkt:
 MK = {}                 # (o, 1 live / 0 paper) -> Mkt (current and next)
 PENDING = []            # closed markets waiting for their result
 ORD = {}                # order id -> (Mkt, order)   (live mode: to route websocket events)
+PLACED = {}             # order id -> when the user websocket said it was placed, for orders whose own answer has not arrived yet
 ORPHAN = {}             # order id -> (time, size_matched)  websocket news that arrived before the order's own answer did
 ST_LOCK = threading.Lock()
 
@@ -492,7 +596,8 @@ class RUN:
     reprice = REPRICE
     paper_too = PAPER_TOO
     lat_stop = LAT_STOP              # pause entries when the median of the last 10 orders is slower than this (Telegram /maxlag)
-    ping = deque(maxlen=600)         # (t, seconds) plain request to Polymarket's order server every 4 s: the connection itself
+    ws_lead = deque(maxlen=600)      # (t, seconds the websocket's 'placed' came BEFORE the order's own answer)
+    ping = deque(maxlen=2400)         # (t, seconds) plain request to Polymarket's order server every 4 s: the connection itself
     hb_lat = deque(maxlen=600)       # (t, seconds) signed heartbeat request every 5 s: connection + Polymarket's account servers
     reconnects = 0
     last_reconnect = 0.0
@@ -558,6 +663,12 @@ def register_order(m, od):
     with ST_LOCK:
         ORD[od["id"]] = (m, od)
         o = ORPHAN.pop(od["id"], None)
+        tp = PLACED.pop(od["id"], None)
+    if tp is not None and od.get("t_ws") is None:      # the websocket had already said "placed" before the answer reached us
+        od["t_ws"] = tp
+        RUN.ws_lat.append((tp, tp - od["t_dec"]))
+        RUN.ws_lead.append((tp, od["t_resp"] - tp))    # positive: the order was live this long before we were told by the answer
+        db("update orders set t_ws=? where id=?", (tp, od["id"]))
     if o:
         apply_matched(m, od, o[1], "ws-early")
 
@@ -720,7 +831,7 @@ def do_cancel(m, ods, t_dec):
     t = time.time()
     if counts(m):
         RUN.cancels += len(ids)
-        RUN.cx_lat.append((t, t - t_dec))
+        RUN.cx_lat.append((t, t - min([od.get("t_cx") or t_dec for od in ods] + [t_dec])))
     resync = []
     with m.lock:
         for od in ods:
@@ -732,7 +843,7 @@ def do_cancel(m, ods, t_dec):
                 if tj and i in canceled and counts(m):
                     RUN.jump_lat.append((t, t_send - tj, t - tj, od.get("t_resp", 0) > tj))
                 db("update orders set status=?, t_cx_dec=?, t_cx_resp=?, t_jump=?, note=coalesce(note,'')||? where id=?",
-                   ("cancelled" if i in canceled else "gone", t_dec, t, tj, (" | " + str(notc.get(i))[:80]) if i in notc else "", i))
+                   ("cancelled" if i in canceled else "gone", od.get("t_cx") or t_dec, t, tj, (" | " + str(notc.get(i))[:80]) if i in notc else "", i))
                 if i in notc:
                     resync.append(od)
     for od in resync:                           # "not cancelled" usually means it was filled: make sure we counted it
@@ -1053,6 +1164,11 @@ def on_user_msg(msg):
         with ST_LOCK:
             hit = ORD.get(oid)
             if hit is None:
+                if typ == "PLACEMENT":
+                    PLACED[oid] = now
+                    if len(PLACED) > 3000:
+                        for k in [k for k, v in PLACED.items() if now - v > 120]:
+                            PLACED.pop(k, None)
                 if sm > 0:
                     ORPHAN[oid] = (now, sm)
                     if len(ORPHAN) > 2000:
@@ -1063,6 +1179,7 @@ def on_user_msg(msg):
         if typ == "PLACEMENT" and od.get("t_ws") is None:
             od["t_ws"] = now
             RUN.ws_lat.append((now, now - od["t_dec"]))
+            RUN.ws_lead.append((now, od.get("t_resp", now) - now))      # negative: the websocket told us AFTER the answer
             db("update orders set t_ws=? where id=?", (now, oid))
         if sm > 0:
             apply_matched(m, od, sm, "ws")
@@ -1285,42 +1402,59 @@ def heartbeat_worker():
 
 
 def reconnect(reason):
-    """open a fresh connection to Polymarket and switch to it (the old one is closed a little later, once anything in flight is done)"""
+    """close every connection to Polymarket and open fresh ones"""
     try:
-        import httpx
-        import py_clob_client_v2.http_helpers.helpers as hh
-        old = hh._http_client
-        new = httpx.Client(http2=True, timeout=httpx.Timeout(15.0, connect=5.0))
         t0 = time.time()
-        new.get(f"{CLOB_BASE}/ok")                       # open and warm it before anything uses it
-        first = time.time() - t0
-        t0 = time.time()
-        new.get(f"{CLOB_BASE}/ok")
-        hh._http_client = new
+        if CONNS.size > 0:
+            CONNS.reset()
+            d = CONNS.warm_one()
+            msg = (f"fresh connections to Polymarket ({reason}): {len(CONNS.idle)} opened in {secs(time.time() - t0)}, "
+                   f"a request on one now takes {secs(d) if d is not None else '?'}")
+        else:
+            import httpx
+            import py_clob_client_v2.http_helpers.helpers as hh
+            old = hh._http_client
+            new = httpx.Client(http2=True, timeout=httpx.Timeout(15.0, connect=5.0))
+            new.get(f"{CLOB_BASE}/ok")
+            hh._http_client = new
+            threading.Timer(15, old.close).start()
+            msg = f"fresh connection to Polymarket ({reason}), opened in {secs(time.time() - t0)}"
         RUN.reconnects += 1
         RUN.last_reconnect = time.time()
-        threading.Timer(15, old.close).start()
-        msg = f"new connection to Polymarket ({reason}): opening it took {secs(first)}, a request on it now takes {secs(time.time() - t0)}"
         event("reconnect", msg)
         return msg
     except Exception as e:
         err("reconnect", e)
-        return f"could not open a new connection: {str(e)[:120]}"
+        return f"could not open new connections: {str(e)[:120]}"
 
 
 def keepwarm_worker():
-    """a tiny request every few seconds so the connection to Polymarket never goes cold (a cold one costs 1-4 s on the next order).
-    It is timed: that is the speed of the connection itself, with no order involved. A connection that stays slow is replaced."""
+    """keeps every idle connection to Polymarket open and warm (a cold one costs a handshake on the next order) and times it:
+    that is the speed of the connection itself, with no order involved. Connections that stay slow are replaced."""
+    try:
+        clob()
+        CONNS.fill()
+        log.info(f"{len(CONNS.idle)} connections to Polymarket open (one per request in flight)")
+    except Exception as e:
+        err("keepwarm-start", e)
     while not STOP.is_set():
-        time.sleep(4)
+        time.sleep(1.0 if CONNS.size > 0 else 4.0)
         try:
             t0 = time.time()
-            clob().get_ok()
+            if CONNS.size > 0:
+                d = CONNS.warm_one()
+                if len(CONNS.idle) + CONNS.busy < CONNS.size:
+                    CONNS.fill()
+                if d is None:
+                    continue
+            else:
+                clob().get_ok()
+                d = time.time() - t0
             now = time.time()
-            RUN.ping.append((now, now - t0))
-            last = [x[1] for x in RUN.ping if now - x[0] < 30][-5:]
-            if len(last) >= 5 and min(last) > 0.4 and now - RUN.last_reconnect > 300:
-                tg(f"connection to Polymarket is slow (last 5 plain requests all over 0.4 s). " + reconnect("slow connection"))
+            RUN.ping.append((now, d))
+            last = [x[1] for x in RUN.ping if now - x[0] < 30][-8:]
+            if len(last) >= 8 and min(last) > 0.4 and now - RUN.last_reconnect > 300:
+                tg("connections to Polymarket are slow (last 8 plain requests all over 0.4 s). " + reconnect("slow connections"))
         except Exception as e:
             err("keepwarm", e)
 
@@ -1335,10 +1469,11 @@ def lat_line():
     jf = [x[2] for x in RUN.jump_lat if now - x[0] < 1800 and x[3]]
     lg = [x[1] for x in PX.lag if now - x[0] < 1800]
     pg = [x[1] for x in RUN.ping if now - x[0] < 1800]
+    wl = [x[1] for x in RUN.ws_lead if now - x[0] < 1800]
     hbl = [x[1] for x in RUN.hb_lat if now - x[0] < 1800]
     jc = [x[2] for x in RUN.jump_lat if now - x[0] < 1800]
     f = lambda xs: f"{med(xs):.2f}/{pct(xs, 0.9):.2f} s" if xs else "-"
-    return f"order {f(p)} (of which our own work {f(sg)}), cancel {f(c)}, seen on websocket {f(w)} | Polymarket connection: plain request {f(pg)}, signed request {f(hbl)} | Binance price age {f(lg)} | jump -> pulled (confirmed) {f(jc)} (n={len(jc)}; resting orders: cancel sent {f(js)}; {len(jf)} were still on their way when the jump hit) [middle/slowest 10%, last 30 min, n={len(p)}]"
+    return f"order {f(p)} (of which our own work {f(sg)}), cancel {f(c)}, seen on websocket {f(w)} | websocket said 'placed' before the answer arrived by {f(wl)} (n={len(wl)}) | Polymarket connections ({len(CONNS.idle)} idle, most in use at once {CONNS.peak}, opened {CONNS.made}): plain request {f(pg)}, signed request {f(hbl)} | Binance price age {f(lg)} | jump -> pulled (confirmed) {f(jc)} (n={len(jc)}; resting orders: cancel sent {f(js)}; {len(jf)} were still on their way when the jump hit) [middle/slowest 10%, last 30 min, n={len(p)}]"
 
 
 def summary(title="status"):
@@ -1839,7 +1974,7 @@ def speed_report():
             c.get_ok()
             ts.append(time.time() - t0)
             time.sleep(0.2)
-        L.append(f"plain request on the bot's open connection: {secs(med(ts))} (fastest {secs(min(ts))})")
+        L.append(f"plain request on an open connection: {secs(med(ts))} (fastest {secs(min(ts))})")
         t0 = time.time()
         balance()
         L.append(f"signed request (balance): {secs(time.time() - t0)}")
@@ -1859,6 +1994,9 @@ def speed_report():
             L.append("order test skipped: no market open yet")
     except Exception as e:
         L.append(f"FAILED: {api_error_text(e)}")
+    wl = [x[1] for x in RUN.ws_lead if time.time() - x[0] < 1800]
+    if wl:
+        L.append(f"last {len(wl)} real orders: Polymarket's websocket said 'placed' {secs(med(wl))} before the answer reached the bot (middle)")
     recent = [x[1] for x in RUN.post_lat if time.time() - x[0] < 1800]
     if recent:
         L.append(f"the bot's own last {len(recent)} orders: middle {secs(med(recent))}")
