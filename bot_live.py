@@ -21,7 +21,7 @@ Safety
     * daily loss limit, minimum balance, pause when orders get slow or keep failing, pause when the Binance feed is stale
     * Polymarket "heartbeat": if this process dies, Polymarket cancels its open orders by itself within ~15 s
     * on shutdown (SIGTERM) all its open orders are cancelled
-    * geographic eligibility is enforced separately by the deployment server
+    * logs Polymarket's geoblock answer for this server at start (you are responsible for trading only where it is allowed)
 
 Railway variables (same names as the 50secmaker bot where they overlap)
     POLY_PRIVATE_KEY, POLY_FUNDER, POLY_SIG_TYPE (default 1)      wallet. Never put these anywhere but Railway variables.
@@ -360,6 +360,8 @@ class RUN:
     post_rej = 0
     consec_err = 0
     cancels = 0
+    blocked = None                   # geoblock answer
+    block_note = ""                  # why real orders were refused at start (location)
     dry_n = 0
     hb_ok = 0
     hb_fail = 0
@@ -1079,7 +1081,7 @@ def save_state():
 
 def switch_line():
     if not LIVE:
-        real = "real orders OFF (LIVE_ENABLED is off in Railway) - paper only"
+        real = f"real orders OFF ({RUN.block_note or 'LIVE_ENABLED is off in Railway'}) - paper only"
     else:
         real = "real orders ON" if RUN.live_on else "real orders OFF (/live off) - paper only"
     st = "STOPPED (/start)" if RUN.halt else ("PAUSED (/resume)" if RUN.manual_pause else "running")
@@ -1135,7 +1137,7 @@ def handle_cmd(text):
             tg("real orders were already off (LIVE_ENABLED is off in Railway). Paper trading keeps going.")
     elif cmd == "/live" and arg == "on":
         RUN.live_on = True; save_state(); EV.set(); event("tg-live-on")
-        tg(("real orders ON from the next market." if LIVE else "LIVE_ENABLED is off in Railway, so it stays on paper. Set LIVE_ENABLED=on there for real orders.")
+        tg(("real orders ON from the next market." if LIVE else ("noted, but " + (RUN.block_note + ", so it stays on paper." if RUN.block_note else "LIVE_ENABLED is off in Railway, so it stays on paper. Set LIVE_ENABLED=on there for real orders.")))
            + (" (still stopped: send /start)" if RUN.halt else "") + (" (still paused: send /resume)" if RUN.manual_pause else ""))
     elif cmd == "/stop":
         RUN.halt = True; save_state(); EV.set(); event("tg-stop")
@@ -1226,6 +1228,24 @@ def on_term(sig, frm):
 
 def startup_checks():
     global LIVE
+    where = ""
+    for i in range(3):
+        try:
+            g = requests.get("https://polymarket.com/api/geoblock", timeout=10).json()
+            RUN.blocked = bool(g.get("blocked"))
+            where = f"{g.get('country')}/{g.get('region')}"
+            log.info(f"geoblock check (Polymarket's location rule for this server): blocked={g.get('blocked')} country={g.get('country')} region={g.get('region')}")
+            break
+        except Exception as e:
+            err("geoblock", e)
+            time.sleep(2)
+    # Polymarket does not allow trading from restricted locations: no real orders unless the check positively says this location is allowed
+    if LIVE and RUN.blocked is not False:
+        LIVE = False
+        RUN.block_note = (f"Polymarket's location check says this server's location ({where}) is restricted" if RUN.blocked
+                          else "Polymarket's location check could not be completed")
+        event("no-trading", RUN.block_note + "; real orders are off, running as DRY RUN")
+        tg(RUN.block_note + ". Real orders are OFF - the bot runs on paper only. Real trading needs a server location that Polymarket allows.")
     if not LIVE:
         log.info("DRY RUN: no real orders. Set LIVE_ENABLED=on to trade.")
         return
