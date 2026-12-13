@@ -45,7 +45,7 @@ from zoneinfo import ZoneInfo
 import requests
 import websocket
 
-VERSION = "1.4"
+VERSION = "1.6"
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s", stream=sys.stdout)
 log = logging.getLogger("mm")
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -1057,7 +1057,7 @@ def report_worker():
 STATE_PATH = os.path.join(os.path.dirname(DB_PATH) or ".", "mm_live_state.json")
 HELP = ("commands:\n/status - where things stand\n/live off - no real orders; keeps trading on paper\n/live on - real orders again (only if LIVE_ENABLED=on in Railway)\n"
         "/live - show the switches\n/pause - no new entries (what is held is still paired off)\n/resume - continue after /pause\n"
-        "/stop - stop everything, paper included\n/start - continue after /stop\n/balance - cash and positions in the wallet\n/help")
+        "/stop - stop everything, paper included\n/start - continue after /stop\n/balance - cash and positions in the wallet\n/diag - check location, connection, keys, balance and signing (sends no order)\n/help")
 
 
 def load_state():
@@ -1113,11 +1113,56 @@ def wallet_line():
     return "wallet: " + " | ".join(parts)
 
 
+def diag_text():
+    """read-only check of every step up to placing an order. Sends no order."""
+    L = []
+    t0 = time.time()
+    try:
+        r = requests.get("https://polymarket.com/api/geoblock", timeout=10)
+        L.append(f"1 location check: {r.text.strip()[:200]} ({(time.time() - t0) * 1000:.0f} ms)")
+    except Exception as e:
+        L.append(f"1 location check: FAILED {str(e)[:120]}")
+    for name, url in (("2 order server", f"{CLOB_BASE}/ok"), ("3 order server clock", f"{CLOB_BASE}/time")):
+        t1 = time.time()
+        try:
+            r = requests.get(url, timeout=10)
+            L.append(f"{name}: HTTP {r.status_code} {r.text.strip()[:60]} ({(time.time() - t1) * 1000:.0f} ms)")
+        except Exception as e:
+            L.append(f"{name}: FAILED {str(e)[:120]}")
+    try:
+        c = clob()
+        L.append(f"4 keys: OK, API key derived for wallet {POLY_FUNDER[:6]}...{POLY_FUNDER[-4:]} (sig type {POLY_SIG_TYPE})" if POLY_FUNDER else "4 keys: OK")
+        try:
+            L.append(f"5 balance: ${balance():.2f}")
+        except Exception as e:
+            L.append(f"5 balance: FAILED {api_error_text(e)}")
+        try:
+            cur = MK.get(window(time.time())) or next(iter(MK.values()), None)
+            if cur:
+                from py_clob_client_v2 import OrderArgs, PartialCreateOrderOptions
+                import py_clob_client_v2.client as cm
+                t1 = time.time()
+                o = c.create_order(OrderArgs(token_id=cur.tok[0], price=0.01, size=MIN_ORDER, side="BUY"), PartialCreateOrderOptions(tick_size="0.01", neg_risk=False))
+                L.append(f"6 order signing: OK, {'v2' if cm._is_v2_order(o) else 'v1'} order signed locally in {(time.time() - t1) * 1000:.0f} ms (NOT sent)")
+            else:
+                L.append("6 order signing: skipped (no market open yet)")
+        except Exception as e:
+            L.append(f"6 order signing: FAILED {api_error_text(e)}")
+    except Exception as e:
+        L.append(f"4 keys: FAILED {api_error_text(e)}")
+    L.append(f"7 bot: {'LIVE' if LIVE else 'paper'} | {switch_line()}")
+    L.append("nothing was sent to the exchange")
+    return "diagnosis:\n" + "\n".join(L)
+
+
 def handle_cmd(text):
     parts = text.strip().lower().split()
     cmd, arg = parts[0].split("@")[0], (parts[1] if len(parts) > 1 else "")
     if cmd == "/status":
         tg(summary() + "\n" + switch_line() + "\n" + wallet_line())
+    elif cmd in ("/diag", "/check"):
+        tg("running checks, about 10 seconds...")
+        POOL.submit(lambda: tg(diag_text()))
     elif cmd in ("/balance", "/wallet"):
         tg(wallet_line())
     elif cmd == "/pause":
@@ -1229,9 +1274,18 @@ def on_term(sig, frm):
 def startup_checks():
     global LIVE
     where = ""
+    raw_le = os.environ.get("LIVE_ENABLED", "")
+    log.info(f"LIVE_ENABLED in Railway = {raw_le!r} -> {'on' if LIVE else 'OFF (needs exactly on / true / yes / 1)'}")
+    if not RUN.live_on:
+        log.warning("Telegram /live off was saved from before the restart: real orders stay OFF until you send /live on")
+        tg("note: /live off is still saved from before the restart, so real orders are off. Send /live on to turn them back on.")
     for i in range(3):
         try:
-            g = requests.get("https://polymarket.com/api/geoblock", timeout=10).json()
+            r = requests.get("https://polymarket.com/api/geoblock", timeout=10)
+            try:
+                g = r.json()
+            except Exception:
+                raise RuntimeError(f"HTTP {r.status_code}, not JSON: {r.text.strip()[:150]}")
             RUN.blocked = bool(g.get("blocked"))
             where = f"{g.get('country')}/{g.get('region')}"
             log.info(f"geoblock check (Polymarket's location rule for this server): blocked={g.get('blocked')} country={g.get('country')} region={g.get('region')}")
@@ -1239,13 +1293,16 @@ def startup_checks():
         except Exception as e:
             err("geoblock", e)
             time.sleep(2)
-    # Polymarket does not allow trading from restricted locations: no real orders unless the check positively says this location is allowed
-    if LIVE and RUN.blocked is not False:
+    # A server that Polymarket says is blocked stays on paper (its orders would only be rejected).
+    # If the check itself could not be read, trade anyway and say so: Polymarket still refuses orders from a blocked server.
+    if LIVE and RUN.blocked is True:
         LIVE = False
-        RUN.block_note = (f"Polymarket's location check says this server's location ({where}) is restricted" if RUN.blocked
-                          else "Polymarket's location check could not be completed")
+        RUN.block_note = f"Polymarket's location check says this server's location ({where}) is restricted - move the Railway service to the same region as your other live bots"
         event("no-trading", RUN.block_note + "; real orders are off, running as DRY RUN")
-        tg(RUN.block_note + ". Real orders are OFF - the bot runs on paper only. Real trading needs a server location that Polymarket allows.")
+        tg(RUN.block_note + ". Real orders are OFF - paper only until the server region is changed.")
+    elif LIVE and RUN.blocked is None:
+        event("geoblock-unknown", "location check could not be read; trading live anyway (Polymarket rejects orders from blocked servers)")
+        tg("warning: the location check could not be read, trading live anyway. If orders get rejected, check the Railway region.")
     if not LIVE:
         log.info("DRY RUN: no real orders. Set LIVE_ENABLED=on to trade.")
         return
