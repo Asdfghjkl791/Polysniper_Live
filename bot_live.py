@@ -45,7 +45,7 @@ from zoneinfo import ZoneInfo
 import requests
 import websocket
 
-VERSION = "1.8"
+VERSION = "1.9"
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s", stream=sys.stdout)
 log = logging.getLogger("mm")
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -145,6 +145,10 @@ def db_worker():
         kt real, official_start real, official_end real);
     create table if not exists events(ts real, kind text, note text);
     """)
+    try:
+        con.execute("alter table orders add column t_jump real")
+    except Exception:
+        pass
     con.commit()
     last = time.time()
     while True:
@@ -195,6 +199,7 @@ class PX:
     sec = deque(maxlen=1300)     # one sample a second
     sig = 0.0                    # volatility per sqrt(second), last 10 minutes
     pull_until = 0.0
+    jump_t = 0.0                 # when the last 2bp jump arrived (bot's clock, same as COMBO's t0)
     jumps = 0
     msgs = 0
 
@@ -227,6 +232,7 @@ def binance_worker():
                     if abs(mv) >= JUMP_BP and now > PX.pull_until - PULL_S + 1.0:
                         PX.jumps += 1
                         PX.pull_until = now + PULL_S
+                        PX.jump_t = now
                 EV.set()
         except Exception as e:
             err("binance", e)
@@ -372,6 +378,7 @@ class RUN:
     post_lat = deque(maxlen=400)     # (t, decision->answer seconds, sign seconds)
     cx_lat = deque(maxlen=400)
     ws_lat = deque(maxlen=400)       # decision -> seen on the user websocket
+    jump_lat = deque(maxlen=400)     # (t, jump -> cancel sent, jump -> cancel confirmed): orders pulled because of a jump
     post_err = 0
     post_ok = 0
     post_rej = 0
@@ -494,6 +501,7 @@ def do_post(m, s, px, size, t_dec, ctx):
 def do_cancel(m, ods, t_dec):
     ids = [od["id"] for od in ods]
     canceled, notc = [], {}
+    t_send = time.time()
     try:
         if m.live:
             r = clob().cancel_orders(ids) or {}
@@ -515,8 +523,11 @@ def do_cancel(m, ods, t_dec):
             if i in canceled or i in notc:
                 od["state"] = "gone"
                 m.dying.pop(i, None)
-                db("update orders set status=?, t_cx_dec=?, t_cx_resp=?, note=coalesce(note,'')||? where id=?",
-                   ("cancelled" if i in canceled else "gone", t_dec, t, (" | " + str(notc.get(i))[:80]) if i in notc else "", i))
+                tj = od.pop("t_jump", None)
+                if tj and i in canceled:
+                    RUN.jump_lat.append((t, t_send - tj, t - tj))
+                db("update orders set status=?, t_cx_dec=?, t_cx_resp=?, t_jump=?, note=coalesce(note,'')||? where id=?",
+                   ("cancelled" if i in canceled else "gone", t_dec, t, tj, (" | " + str(notc.get(i))[:80]) if i in notc else "", i))
                 if i in notc:
                     resync.append(od)
     for od in resync:                           # "not cancelled" usually means it was filled: make sure we counted it
@@ -606,6 +617,8 @@ def quote(m, now):
             if lv is not None:
                 lv["state"] = "dying"
                 lv["t_cx"] = now
+                if now < PX.pull_until and PX.jump_t and now - PX.jump_t < PULL_S:
+                    lv["t_jump"] = PX.jump_t       # pulled because of a jump: time it from the jump
                 m.dying[lv["id"]] = now
                 cancel.append(lv)
                 side.live = None
@@ -1039,8 +1052,10 @@ def lat_line():
     sg = [x[2] for x in RUN.post_lat if now - x[0] < 1800]
     c = [x[1] for x in RUN.cx_lat if now - x[0] < 1800]
     w = [x[1] for x in RUN.ws_lat if now - x[0] < 1800]
+    js = [x[1] for x in RUN.jump_lat if now - x[0] < 1800]
+    jc = [x[2] for x in RUN.jump_lat if now - x[0] < 1800]
     f = lambda xs: f"{med(xs) * 1000:.0f}/{pct(xs, 0.9) * 1000:.0f}ms" if xs else "-"
-    return f"order {f(p)} (of which our own work {f(sg)}), cancel {f(c)}, seen on websocket {f(w)} [median/90th pct, last 30 min, n={len(p)}]"
+    return f"order {f(p)} (of which our own work {f(sg)}), cancel {f(c)}, seen on websocket {f(w)} | jump -> cancel sent {f(js)}, jump -> pulled (confirmed) {f(jc)} (n={len(jc)}) [median/90th pct, last 30 min, n={len(p)}]"
 
 
 def summary(title="status"):
