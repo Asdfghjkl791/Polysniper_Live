@@ -37,6 +37,7 @@ Railway variables (same names as the 50secmaker bot where they overlap)
     TG_SUMMARY_MIN       120    minutes between Telegram summaries (0 = off)
     DB_PATH              /data/mm_live.db  (put it on a volume)
     FILL_PAUSE           0      seconds; after a fill, no NEW entry on that side for this long (0 = off; pairing off is never blocked)
+    MAX_SHARES           50     the most Telegram /size allows
     BEHIND_BID           0      1 = never be the best bid (bid 1c under everyone else's best); Telegram /behind changes it
     BN_SECOND            on     second Binance connection; whichever delivers a price first is used
 """
@@ -48,7 +49,7 @@ from zoneinfo import ZoneInfo
 import requests
 import websocket
 
-VERSION = "2.2"
+VERSION = "2.4"
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s", stream=sys.stdout)
 log = logging.getLogger("mm")
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -63,6 +64,8 @@ POLY_FUNDER = os.environ.get("POLY_FUNDER", "").strip()
 POLY_SIG_TYPE = int(os.environ.get("POLY_SIG_TYPE", "1"))
 SIZE = envf("ORDER_SHARES", 5)
 CAP = envf("CAP_SHARES", 3 * SIZE)
+CAP_SET = "CAP_SHARES" in os.environ     # a fixed cap from Railway; otherwise the cap follows /size (3 orders)
+MAX_SHARES = envf("MAX_SHARES", 50)      # the most /size will allow
 DAILY_LOSS_LIMIT = envf("DAILY_LOSS_LIMIT", 50)
 MIN_BALANCE = envf("MIN_BALANCE", 15)
 LAT_STOP = envf("LAT_STOP", 0.9)
@@ -416,7 +419,7 @@ class Mkt:
         self.ws = None
         self.live = LIVE and RUN.live_on     # set when the market is opened: /live on|off takes effect from the next market
         self.fills = 0
-        self.rules = f"behind={RUN.behind_bid} fillpause={RUN.fill_pause:g}"   # the test rules this market started with
+        self.rules = f"behind={RUN.behind_bid} fillpause={RUN.fill_pause:g} size={RUN.size:g}"   # the test rules this market started with
         self.last_fill = [0.0, 0.0]         # when each side was last filled
 
 
@@ -450,6 +453,8 @@ class RUN:
     fills_n = 0
     fills_run = 0
     behind_bid = BEHIND_BID
+    size = SIZE
+    cap = CAP
     fill_pause = FILL_PAUSE
     jump_lat = deque(maxlen=400)     # (t, jump -> cancel sent, jump -> cancel confirmed): orders pulled because of a jump
     post_err = 0
@@ -722,8 +727,8 @@ def quote(m, now):
         cancel = []
         for s in (0, 1):
             side, b = m.sides[s], m.book[s]
-            target, size = -1, SIZE
-            inv_ok = (net < CAP) if s == 0 else (-net < CAP)
+            target, size = -1, RUN.size
+            inv_ok = (net < RUN.cap) if s == 0 else (-net < RUN.cap)
             deficit = (net < 0) if s == 0 else (net > 0)
             entry_ok = in_time and zone and inv_ok and not guard and elapsed <= STOP_AT and not m.quiet and not (RUN.fill_pause > 0 and now - m.last_fill[s] < RUN.fill_pause) and RUN.entries_ok and not RUN.halt and not RUN.manual_pause and not (m.live and not RUN.live_on) and not STOP.is_set()
             pair_ok = (not entry_ok) and deficit and in_time and zone and not guard and not RUN.halt and not (m.live and not RUN.live_on) and not STOP.is_set()
@@ -737,7 +742,7 @@ def quote(m, now):
                 if target < 2 or target > 97:
                     target = -1
                 if pair_ok:
-                    size = math.floor(min(SIZE, abs(net)) * 100) / 100.0
+                    size = math.floor(min(RUN.size, abs(net)) * 100) / 100.0
                     if size < MIN_ORDER:
                         target = -1          # what is left to pair is under Polymarket's minimum order
             lv = side.live
@@ -1227,9 +1232,9 @@ def report_worker():
 STATE_PATH = os.path.join(os.path.dirname(DB_PATH) or ".", "mm_live_state.json")
 HELP = ("commands:\n/status - where things stand\n/live off - no real orders; keeps trading on paper\n/live on - real orders again (only if LIVE_ENABLED=on in Railway)\n"
         "/live - show the switches\n/pause - no new entries (what is held is still paired off)\n/resume - continue after /pause\n"
-        "/stop - stop everything, paper included\n/start - continue after /stop\n/balance - cash and positions in the wallet\n/diag - check location, connection, keys, balance and signing (sends no order)\n/db - send the database file (every order and fill, with timings)\n"
+        "/stop - stop everything, paper included\n/start - continue after /stop\n/balance - cash and positions in the wallet\n/diag - check location, connection, keys, balance and signing (sends no order)\n/db - send the database file (every order and fill, with timings)\n/livedata [today] - live results + live markets and fills as CSV files\n/paperdata [today] - the same for paper\n"
         "/paper on - paper only (same as /live off) · /paper off - real orders again\n"
-        "/behind on|off|2 - never be the best bid (bid 1c, or 2c, under everyone else)\n/fillpause 2|off - after a fill, no new entry on that side for 2 s\n/rules - show the test rules\n/help")
+        "/behind on|off|2 - never be the best bid (bid 1c, or 2c, under everyone else)\n/fillpause 2|off - after a fill, no new entry on that side for 2 s\n/size 10 - shares per order (5 is the minimum)\n/rules - show the size and test rules\n/help")
 
 
 def load_state():
@@ -1239,6 +1244,8 @@ def load_state():
         RUN.manual_pause, RUN.halt, RUN.live_on = bool(j.get("paused")), bool(j.get("stop")), bool(j.get("live_on", True))
         if "behind_bid" in j:
             RUN.behind_bid, RUN.fill_pause = int(j["behind_bid"]), float(j["fill_pause"])
+        if "size" in j:
+            RUN.size, RUN.cap = float(j["size"]), float(j["cap"])
         if RUN.manual_pause or RUN.halt or not RUN.live_on:
             log.info(f"kept from before the restart (Telegram): {'stopped' if RUN.halt else ''} {'paused' if RUN.manual_pause else ''} {'' if RUN.live_on else 'real orders off (paper only)'}")
     except Exception:
@@ -1248,13 +1255,14 @@ def load_state():
 def save_state():
     try:
         with open(STATE_PATH, "w") as f:
-            json.dump({"paused": RUN.manual_pause, "stop": RUN.halt, "live_on": RUN.live_on, "behind_bid": RUN.behind_bid, "fill_pause": RUN.fill_pause, "t": time.time()}, f)
+            json.dump({"paused": RUN.manual_pause, "stop": RUN.halt, "live_on": RUN.live_on, "behind_bid": RUN.behind_bid, "fill_pause": RUN.fill_pause, "size": RUN.size, "cap": RUN.cap, "t": time.time()}, f)
     except Exception as e:
         err("state", e)
 
 
 def rules_line():
-    return (f"test rules: behind best bid {'ON (' + str(RUN.behind_bid) + 'c under)' if RUN.behind_bid else 'off'} | "
+    return (f"order size {RUN.size:g} shares (about ${RUN.size * 0.5:.2f} at 50c), most lopsided {RUN.cap:g} | "
+            f"test rules: behind best bid {'ON (' + str(RUN.behind_bid) + 'c under)' if RUN.behind_bid else 'off'} | "
             f"pause after a fill {str(RUN.fill_pause) + 's' if RUN.fill_pause else 'off'}")
 
 
@@ -1334,6 +1342,53 @@ def diag_text():
     return "diagnosis:\n" + "\n".join(L)
 
 
+def send_mode_data(live, which="all"):
+    """/livedata or /paperdata: a short summary, plus the markets and the fills of that mode as two CSV files (open in any spreadsheet app)"""
+    import csv, io
+    mode = "live" if live else "paper"
+    try:
+        con = sqlite3.connect(DB_FILE[0], timeout=30)
+        since = 0.0
+        if which == "today":
+            since = datetime.now(TOR).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+        mk = con.execute("select o, result, pnl, up_sh, up_cost, dn_sh, dn_cost, rules from markets where live=? and pnl is not null and up_sh+dn_sh>0 and o>=? order by o",
+                         (int(live), since)).fetchall()
+        if not mk:
+            tg(f"no settled {mode} markets {'today' if which == 'today' else 'yet'}")
+            return
+        nf = dict(con.execute("select f.o, count(*) from fills f join markets m on f.o=m.o where m.live=? and f.qty>0 and f.o>=? group by f.o", (int(live), since)).fetchall())
+        fl = con.execute("select f.ts, f.o, f.side, f.px, f.qty, f.src, o.fair, o.bb, o.ba, o.sec_left from fills f join markets m on f.o=m.o "
+                         "left join orders o on o.id=f.id where m.live=? and f.o>=? order by f.ts", (int(live), since)).fetchall()
+        con.close()
+        tor = lambda t: datetime.fromtimestamp(t, TOR).strftime("%Y-%m-%d %H:%M:%S")
+        b1 = io.StringIO(); w = csv.writer(b1)
+        w.writerow(["market start (Toronto)", "winner", "result $", "fills", "up shares", "up cost $", "down shares", "down cost $", "pairs", "pair cost (c)", "rules"])
+        tot = sh = 0.0; wins = 0; pcs = []
+        for o, res, pnl, us, uc, ds, dc, rules in mk:
+            pc = round((uc / us + dc / ds) * 100, 1) if us and ds else ""
+            if pc != "":
+                pcs.append(pc)
+            w.writerow([tor(o), "Up" if res == "UP" else "Down", round(pnl, 2), nf.get(o, 0), round(us, 2), round(uc, 2), round(ds, 2), round(dc, 2), round(min(us, ds), 2), pc, rules or "old"])
+            tot += pnl; sh += us + ds; wins += pnl > 0
+        b2 = io.StringIO(); w = csv.writer(b2)
+        w.writerow(["fill time (Toronto)", "market start", "side", "price (c)", "shares", "source", "fair when placed (c)", "best bid (c)", "best ask (c)", "seconds left"])
+        for ts, o, sd, px, q, src, fair, bb, ba, sl in fl:
+            w.writerow([tor(ts), tor(o), "Up" if sd == 0 else "Down", px, round(q, 2), src, "" if fair is None else round(fair, 1), bb, ba, sl])
+        pcs.sort()
+        tg(f"{mode.upper()} data ({'today' if which == 'today' else 'all'}): {len(mk)} markets, {money(tot)} | {100 * tot / sh:+.2f}c per share bought | "
+           f"{100 * wins / len(mk):.0f}% of markets made money | median pair cost {pcs[len(pcs) // 2] if pcs else '-'}c | {sum(1 for x in fl if x[4] > 0)} fills")
+        stamp = datetime.now(TOR).strftime("%b%d_%H%M")
+        for name, buf in ((f"{mode}_markets_{stamp}.csv", b1), (f"{mode}_fills_{stamp}.csv", b2)):
+            requests.post(f"https://api.telegram.org/bot{TG_TOKEN}/sendDocument", data={"chat_id": TG_CHAT},
+                          files={"document": (name, buf.getvalue().encode())}, timeout=120)
+    except Exception as e:
+        tg(f"{mode} data not sent: {str(e)[:150]}")
+
+
+def money(x):
+    return f"{'+' if x >= 0 else '-'}${abs(x):.2f}"
+
+
 def send_db():
     """a consistent copy of the database, zipped, sent as a Telegram file"""
     try:
@@ -1362,6 +1417,9 @@ def handle_cmd(text):
     elif cmd in ("/diag", "/check"):
         tg("running checks, about 10 seconds...")
         POOL.submit(lambda: tg(diag_text()))
+    elif cmd in ("/livedata", "/paperdata"):
+        tg(("live" if cmd == "/livedata" else "paper") + " data coming...")
+        POOL.submit(send_mode_data, cmd == "/livedata", "today" if arg == "today" else "all")
     elif cmd in ("/db", "/export"):
         tg("sending the database...")
         POOL.submit(send_db)
@@ -1409,6 +1467,19 @@ def handle_cmd(text):
             return
         save_state(); EV.set(); event("tg-behind", str(RUN.behind_bid))
         tg("from now: " + rules_line())
+    elif cmd == "/size":
+        try:
+            v = float(arg)
+            if not MIN_ORDER <= v <= MAX_SHARES:
+                raise ValueError
+        except ValueError:
+            tg(f"use /size 10 (shares per order, {MIN_ORDER:g} to {MAX_SHARES:g}; MAX_SHARES in Railway raises the top)\n" + rules_line())
+            return
+        RUN.size = v
+        if not CAP_SET:
+            RUN.cap = 3 * v
+        save_state(); EV.set(); event("tg-size", f"{v:g}")
+        tg("from now: " + rules_line() + ("\nnote: real orders are ON" if LIVE and RUN.live_on else ""))
     elif cmd == "/fillpause":
         try:
             v = 0.0 if arg in ("off", "") else float(arg)
@@ -1574,7 +1645,7 @@ def main():
     signal.signal(signal.SIGTERM, on_term)
     signal.signal(signal.SIGINT, on_term)
     threading.Thread(target=db_worker, daemon=True).start()
-    log.info(f"MM-LIVE v{VERSION} starting | {'LIVE' if LIVE else 'DRY RUN'} | {SIZE:g} shares per order, cap {CAP:g} | daily loss limit ${DAILY_LOSS_LIMIT:g} | min balance ${MIN_BALANCE:g}")
+    log.info(f"MM-LIVE v{VERSION} starting | {'LIVE' if LIVE else 'DRY RUN'} | {RUN.size:g} shares per order, cap {RUN.cap:g} | daily loss limit ${DAILY_LOSS_LIMIT:g} | min balance ${MIN_BALANCE:g}")
     load_state()
     startup_checks()
     for row in db_query("select coalesce(sum(pnl),0), count(*) from markets where day=? and pnl is not null and live=? and (up_sh+dn_sh)>0", (RUN.day, int(LIVE))):
@@ -1589,8 +1660,8 @@ def main():
         workers.append(telegram_worker)
     for w in workers:
         threading.Thread(target=w, daemon=True, name=w.__name__).start()
-    event("start", f"v{VERSION} {'LIVE' if LIVE else 'DRY RUN'} size {SIZE:g} cap {CAP:g}")
-    tg(f"started v{VERSION} [{'LIVE' if LIVE else 'DRY RUN'}] {SIZE:g} shares per order, cap {CAP:g}, daily loss limit ${DAILY_LOSS_LIMIT:g}. "
+    event("start", f"v{VERSION} {'LIVE' if LIVE else 'DRY RUN'} size {RUN.size:g} cap {RUN.cap:g}")
+    tg(f"started v{VERSION} [{'LIVE' if LIVE else 'DRY RUN'}] {RUN.size:g} shares per order, cap {RUN.cap:g}, daily loss limit ${DAILY_LOSS_LIMIT:g}. "
        f"It needs about 3 minutes of prices before its first quote. " + switch_line() + " | /help for commands")
     while not STOP.is_set():
         time.sleep(1)
