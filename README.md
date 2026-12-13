@@ -1,4 +1,4 @@
-# MM-LIVE v1.2 — BTC 5-minute market maker (pair-only + settlement fix)
+# MM-LIVE v1.3 — BTC 5-minute market maker (pair-only + settlement fix)
 
 Real-order version of the paper bot's `B5 f40 po .5s tw` (with the quiet-market skip, `q10`). The bot is `bot_live.py`.
 
@@ -49,6 +49,10 @@ Set `LIVE_ENABLED=off` (or remove the service). On shutdown it cancels its open 
 - It tracks only its own orders, so another bot trading the same markets on the same wallet does not confuse its numbers, but they share the cash balance.
 - Post-only orders: it never pays a taker fee.
 - Everything is recorded in the database: `orders` (with timings), `fills`, `markets` (result per market), `events`.
+
+## Location rule (v1.3)
+At start the bot asks Polymarket whether this server's location is allowed. If the answer is "restricted", or the check cannot be completed,
+real orders stay **off** and the bot runs on paper only, whatever `LIVE_ENABLED` or Telegram say. It says so in the log and on Telegram.
 
 ## Telegram commands (v1.2)
 Only messages from `TELEGRAM_CHAT_ID` are obeyed. `LIVE_ENABLED` in Railway stays the master switch: Telegram can never turn real orders on by itself.
