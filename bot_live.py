@@ -51,7 +51,7 @@ from zoneinfo import ZoneInfo
 import requests
 import websocket
 
-VERSION = "2.7"
+VERSION = "2.8"
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s", stream=sys.stdout)
 log = logging.getLogger("mm")
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -471,6 +471,7 @@ class RUN:
     behind_bid = BEHIND_BID
     reprice = REPRICE
     paper_too = PAPER_TOO
+    min_tested = None                # smallest maker order Polymarket accepted in /mintest (overrides the listed minimum)
     kept = 0                         # times a resting order was left where it was instead of being moved by 1c
     size = SIZE
     cap = CAP
@@ -711,6 +712,11 @@ def model_up(m, now):
     return ncdf(math.log(S / m.kt) / (sg * math.sqrt(max(20.0, tau - 40.0))))
 
 
+def min_of(m):
+    """the smallest order this market takes: what /mintest proved Polymarket accepts, else what the market lists"""
+    return RUN.min_tested if RUN.min_tested else m.min_size
+
+
 def best_other_bid(b, lv, live):
     """the best bid of everyone else: our own resting order is taken out of the book first (live only; paper orders are not in it)"""
     mine = {}
@@ -759,8 +765,8 @@ def quote(m, now):
         cancel = []
         for s in (0, 1):
             side, b = m.sides[s], m.book[s]
-            target, size = -1, max(RUN.size, m.min_size)
-            cap = RUN.cap if CAP_SET else max(RUN.cap, 3 * m.min_size)
+            target, size = -1, max(RUN.size, min_of(m))
+            cap = RUN.cap if CAP_SET else max(RUN.cap, 3 * min_of(m))
             inv_ok = (net < cap) if s == 0 else (-net < cap)
             deficit = (net < 0) if s == 0 else (net > 0)
             entry_ok = in_time and zone and inv_ok and not guard and elapsed <= STOP_AT and not m.quiet and not (RUN.fill_pause > 0 and now - m.last_fill[s] < RUN.fill_pause) and (RUN.entries_ok or not counts(m)) and not RUN.halt and not RUN.manual_pause and not (m.live and not RUN.live_on) and not STOP.is_set()
@@ -775,8 +781,8 @@ def quote(m, now):
                 if target < 2 or target > 97:
                     target = -1
                 if pair_ok:
-                    size = math.floor(min(max(RUN.size, m.min_size), abs(net)) * 100) / 100.0
-                    if size < m.min_size:
+                    size = math.floor(min(max(RUN.size, min_of(m)), abs(net)) * 100) / 100.0
+                    if size < min_of(m):
                         target = -1          # what is left to pair is under Polymarket's minimum order
             lv = side.live
             if lv is not None and lv["state"] != "live":
@@ -1285,7 +1291,7 @@ HELP = ("commands:\n/status - where things stand\n/live off - no real orders; ke
         "/live - show the switches\n/pause - no new entries (what is held is still paired off)\n/resume - continue after /pause\n"
         "/stop - stop everything, paper included\n/start - continue after /stop\n/balance - cash and positions in the wallet\n/diag - check location, connection, keys, balance and signing (sends no order)\n/db - send the database file (every order and fill, with timings)\n/livedata [today] - live results + live markets and fills as CSV files\n/paperdata [today] - the same for paper\n"
         "/live on|off - real orders on or off (off = paper only)\n/paper on|off - while real orders are on, also run a paper bot in the same markets\n"
-        "/behind on|off|2 - never be the best bid (bid 1c, or 2c, under everyone else)\n/fillpause 2|off - after a fill, no new entry on that side for 2 s\n/reprice 2|off - move a resting order only when the price it wants is 2c away (fewer orders in flight)\n/size 10 - shares per order (never below the market's own minimum)\n/rules - show the size and test rules\n/help")
+        "/behind on|off|2 - never be the best bid (bid 1c, or 2c, under everyone else)\n/fillpause 2|off - after a fill, no new entry on that side for 2 s\n/reprice 2|off - move a resting order only when the price it wants is 2c away (fewer orders in flight)\n/size 10 - shares per order (never below the market's own minimum)\n/mintest 2 - try one real 2-share maker order at 1c, cancelled at once: does Polymarket take it?\n/rules - show the size and test rules\n/help")
 
 
 def load_state():
@@ -1299,6 +1305,8 @@ def load_state():
             RUN.reprice = int(j["reprice"])
         if "paper_too" in j:
             RUN.paper_too = bool(j["paper_too"])
+        if j.get("min_tested"):
+            RUN.min_tested = float(j["min_tested"])
         if "size" in j:
             RUN.size, RUN.cap = float(j["size"]), float(j["cap"])
         if RUN.manual_pause or RUN.halt or not RUN.live_on:
@@ -1310,15 +1318,15 @@ def load_state():
 def save_state():
     try:
         with open(STATE_PATH, "w") as f:
-            json.dump({"paused": RUN.manual_pause, "stop": RUN.halt, "live_on": RUN.live_on, "behind_bid": RUN.behind_bid, "fill_pause": RUN.fill_pause, "reprice": RUN.reprice, "paper_too": RUN.paper_too, "size": RUN.size, "cap": RUN.cap, "t": time.time()}, f)
+            json.dump({"paused": RUN.manual_pause, "stop": RUN.halt, "live_on": RUN.live_on, "behind_bid": RUN.behind_bid, "fill_pause": RUN.fill_pause, "reprice": RUN.reprice, "paper_too": RUN.paper_too, "min_tested": RUN.min_tested, "size": RUN.size, "cap": RUN.cap, "t": time.time()}, f)
     except Exception as e:
         err("state", e)
 
 
 def rules_line():
-    mm = RUN.market_min
+    mm = RUN.min_tested or RUN.market_min
     used = max(RUN.size, mm) if mm else RUN.size
-    note = f" - Polymarket's minimum for this market is {mm:g}, so it orders {used:g}" if mm and RUN.size < mm else ""
+    note = f" - the minimum {'Polymarket accepted in /mintest' if RUN.min_tested else 'this market lists'} is {mm:g}, so it orders {used:g}" if mm and RUN.size < mm else ""
     return (f"order size {RUN.size:g} shares (about ${used * 0.5:.2f} at 50c){note}, most lopsided {RUN.cap:g} | "
             f"test rules: reprice {'only when ' + str(RUN.reprice) + 'c away' if RUN.reprice > 1 else 'every 1c'} | behind best bid {'ON (' + str(RUN.behind_bid) + 'c under)' if RUN.behind_bid else 'off'} | "
             f"pause after a fill {str(RUN.fill_pause) + 's' if RUN.fill_pause else 'off'}")
@@ -1552,6 +1560,16 @@ def handle_cmd(text):
             return
         save_state(); EV.set(); event("tg-reprice", str(RUN.reprice))
         tg("from now: " + rules_line())
+    elif cmd == "/mintest":
+        try:
+            v = float(arg or 2)
+            if not 1 <= v <= 5:
+                raise ValueError
+        except ValueError:
+            tg("use /mintest 2 (shares, 1 to 5): places one real 1c maker order of that size and cancels it at once")
+            return
+        tg(f"testing a {v:g}-share maker order at 1c (cancelled straight away)...")
+        POOL.submit(min_test, v)
     elif cmd == "/fillpause":
         try:
             v = 0.0 if arg in ("off", "") else float(arg)
@@ -1683,6 +1701,43 @@ def startup_checks():
         LIVE = False
         event("no-trading", f"could not connect for trading ({api_error_text(e)}); running as DRY RUN")
         tg(f"could not connect to Polymarket for trading: {api_error_text(e)} - running as dry run")
+
+
+def min_test(n):
+    """one real maker order of n shares at 1c (post-only, so it can never take), cancelled at once: does Polymarket accept that size?"""
+    if not LIVE:
+        tg("the size test needs real-order access (LIVE_ENABLED=on and keys in Railway)")
+        return
+    cur = MK.get((window(time.time()), 1)) or MK.get((window(time.time()), 0))
+    if not cur:
+        tg("no market open yet - try again in a minute")
+        return
+    try:
+        from py_clob_client_v2 import OrderType, PartialCreateOrderOptions
+        import py_clob_client_v2.client as cm
+        c = clob()
+        order = c.create_order(oargs(cur.tok[0], price=0.01, size=n, side="BUY"), PartialCreateOrderOptions(tick_size="0.01", neg_risk=False))
+        owner = c.creds.api_key or ""
+        payload = (cm.order_to_json_v2(order, owner, OrderType.GTC, True, False) if cm._is_v2_order(order) else cm.order_to_json_v1(order, owner, OrderType.GTC, True, False))
+        ser = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
+        headers = c._l2_headers("POST", cm.POST_ORDER, body=payload, serialized_body=ser)
+        try:
+            r = c._post(f"{c.host}{cm.POST_ORDER}", headers=headers, data=ser) or {}
+        except Exception as e:
+            r = {"errorMsg": api_error_text(e)}
+        if isinstance(r, dict) and r.get("success") and r.get("orderID") and not r.get("errorMsg"):
+            x = c.cancel_orders([r["orderID"]]) or {}
+            gone = r["orderID"] in (x.get("canceled") or [])
+            RUN.min_tested = n if n < cur.min_size else None
+            save_state(); EV.set(); event("min-test", f"{n:g} accepted")
+            tg(f"ACCEPTED: Polymarket took a {n:g}-share maker order (1c, ${n * 0.01:.2f}) and it was {'cancelled' if gone else 'NOT confirmed cancelled - check the open orders'}. "
+               + (f"The bot now orders down to {n:g} shares. " if RUN.min_tested else "") + rules_line())
+        else:
+            msg = str((r.get("errorMsg") or r.get("error") or r) if isinstance(r, dict) else r)[:200]
+            event("min-test", f"{n:g} refused: {msg}")
+            tg(f"REFUSED: Polymarket did not take a {n:g}-share maker order. Its answer: {msg}")
+    except Exception as e:
+        tg(f"size test failed: {api_error_text(e)}")
 
 
 def speed_test(tok):
