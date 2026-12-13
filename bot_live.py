@@ -52,7 +52,7 @@ from zoneinfo import ZoneInfo
 import requests
 import websocket
 
-VERSION = "3.2"
+VERSION = "3.3"
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s", stream=sys.stdout)
 log = logging.getLogger("mm")
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -269,7 +269,12 @@ def on_tick(name, d, now):
             PX.sec.append((now, mid))
         if len(h) > 1:
             mv = (mid / h[0][1] - 1) * 1e4
-            if abs(mv) >= JUMP_BP and now > PX.pull_until - PULL_S + 1.0:
+            jb = JUMP_BP
+            if RUN.slow_guard:
+                L = lat_now()
+                if L is not None and L >= 0.4:
+                    jb = min(JUMP_BP, 1.0)
+            if abs(mv) >= jb and now > PX.pull_until - PULL_S + 1.0:
                 PX.jumps += 1
                 PX.pull_until = now + PULL_S
                 PX.jump_t = now
@@ -558,7 +563,7 @@ class Mkt:
         self.live = (LIVE and RUN.live_on) if live is None else live   # set when the market is opened: /live on|off takes effect from the next market
         self.fills = 0
         self.min_size = MIN_ORDER              # Polymarket's minimum order size for this market (from the market's own listing)
-        self.rules = f"behind={RUN.behind_bid} fillpause={RUN.fill_pause:g} size={RUN.size:g} reprice={RUN.reprice}"   # the test rules this market started with
+        self.rules = f"behind={RUN.behind_bid} fillpause={RUN.fill_pause:g} size={RUN.size:g} reprice={RUN.reprice} slowmargin={int(RUN.slow_margin)} slowguard={int(RUN.slow_guard)}"   # the test rules this market started with
         self.last_fill = [0.0, 0.0]         # when each side was last filled
 
 
@@ -602,6 +607,12 @@ class RUN:
     reconnects = 0
     last_reconnect = 0.0
     cancel_mode = CANCEL_MODE        # batch: one 'cancel these orders' request | single: one 'cancel this order' request per order, sent together
+    slow_margin = on_("SLOW_MARGIN", "off")   # bid further under fair when orders are slow
+    slow_guard = on_("SLOW_GUARD", "off")     # pull on a 1bp jump (not 2bp) when orders are slow
+    paper_real_speed = on_("PAPER_REAL_SPEED", "on")   # the paper bot pretends orders take as long as real ones are taking now
+    live_hours = os.environ.get("LIVE_HOURS", "").strip()   # e.g. "0-9": real orders only in these Toronto hours ("" = any hour)
+    probe = None                     # (t, placing seconds) from the last speed test with real orders
+    lat_cache = (0.0, None)
     min_tested = None                # smallest maker order Polymarket accepted in /mintest (overrides the listed minimum)
     kept = 0                         # times a resting order was left where it was instead of being moved by 1c
     size = SIZE
@@ -699,7 +710,7 @@ def do_post(m, s, px, size, t_dec, ctx):
             else:
                 note = str((resp.get("errorMsg") or resp) if isinstance(resp, dict) else resp)[:200]
         else:
-            time.sleep(SIM_LAT)
+            time.sleep(paper_lat())
             t_resp = time.time()
             RUN.dry_n += 1
             oid, ok, note = f"dry-{int(t_resp * 1000)}-{RUN.dry_n}", True, "dry"
@@ -823,7 +834,7 @@ def do_cancel(m, ods, t_dec):
                 canceled = list(r.get("canceled") or [])
                 notc = dict(r.get("not_canceled") or {})
         else:
-            time.sleep(SIM_LAT)
+            time.sleep(paper_lat())
             canceled = ids
     except Exception as e:
         err("cancel", e)
@@ -874,6 +885,55 @@ def model_up(m, now):
 def min_of(m):
     """the smallest order this market takes: what /mintest proved Polymarket accepts, else what the market lists"""
     return RUN.min_tested if RUN.min_tested else m.min_size
+
+
+def paper_lat():
+    """how long a paper order or cancel pretends to take: the speed real orders have now (/paperspeed real), else SIM_LAT"""
+    if RUN.paper_real_speed:
+        L = lat_now()
+        if L is not None:
+            return min(5.0, L)
+    return SIM_LAT
+
+
+def lat_now():
+    """how long real orders take right now (seconds): the middle of the last 10 real orders of the past 10 minutes,
+    else the last speed test with real orders (30 minutes), else None (not known)"""
+    now = time.time()
+    t, v = RUN.lat_cache
+    if now - t < 1.0:
+        return v
+    recent = [x[1] for x in RUN.post_lat if now - x[0] < 600][-10:]
+    if len(recent) >= 5:
+        v = med(recent)
+    elif RUN.probe and now - RUN.probe[0] < 1800:
+        v = RUN.probe[1]
+    else:
+        v = None
+    RUN.lat_cache = (now, v)
+    return v
+
+
+def slow_extra():
+    """extra cents under fair while orders are slow (/slowmargin): 0 under 0.25 s, 1 under 0.5 s, 2 under 0.8 s, 3 above"""
+    if not RUN.slow_margin:
+        return 0
+    L = lat_now()
+    if L is None or L < 0.25:
+        return 0
+    return 1 if L < 0.5 else (2 if L < 0.8 else 3)
+
+
+def in_live_hours(t=None):
+    h = (RUN.live_hours or "").strip()
+    if not h:
+        return True
+    try:
+        a, b = (int(x) for x in h.split("-"))
+    except ValueError:
+        return True
+    hr = datetime.fromtimestamp(t or time.time(), TOR).hour
+    return (a <= hr < b) if a < b else (hr >= a or hr < b)
 
 
 def best_other_bid(b, lv, live):
@@ -932,7 +992,7 @@ def quote(m, now):
             pair_ok = (not entry_ok) and deficit and in_time and zone and not guard and not RUN.halt and not (m.live and not RUN.live_on) and not STOP.is_set()
             if (entry_ok or pair_ok) and fu is not None:
                 f = (fu if s == 0 else 1.0 - fu) * 100.0
-                target = min(int(math.floor(f - MARGIN_C + 1e-9)), b.ba - 1)
+                target = min(int(math.floor(f - MARGIN_C - slow_extra() + 1e-9)), b.ba - 1)
                 if RUN.behind_bid > 0:
                     top = best_other_bid(b, side.live, m.live)
                     if top > 0:
@@ -1214,7 +1274,7 @@ def discover_worker():
         try:
             now = time.time()
             cur = window(now)
-            real = LIVE and RUN.live_on
+            real = LIVE and RUN.live_on and in_live_hours()
             want = ([1] if real else []) + ([0] if (not real or RUN.paper_too) else [])
             for o in ([cur, cur + LEN] if now - cur > LEN - 45 else [cur]):
                 need = [md for md in want if (o, md) not in MK]
@@ -1510,7 +1570,7 @@ HELP = ("commands:\n/status - where things stand\n/live off - no real orders; ke
         "/live - show the switches\n/pause - no new entries (what is held is still paired off)\n/resume - continue after /pause\n"
         "/stop - stop everything, paper included\n/start - continue after /stop\n/balance - cash and positions in the wallet\n/diag - check location, connection, keys, balance and signing (sends no order)\n/db - send the database file (every order and fill, with timings)\n/livedata [today] - live results + live markets and fills as CSV files\n/paperdata [today] - the same for paper\n"
         "/live on|off - real orders on or off (off = paper only)\n/paper on|off - while real orders are on, also run a paper bot in the same markets\n"
-        "/behind on|off|2 - never be the best bid (bid 1c, or 2c, under everyone else)\n/fillpause 2|off - after a fill, no new entry on that side for 2 s\n/reprice 2|off - move a resting order only when the price it wants is 2c away (fewer orders in flight)\n/size 10 - shares per order (never below the market's own minimum)\n/speedtest - how fast Polymarket is right now (3 real 1c orders, cancelled at once)\n/maxlag 0.5 - pause entries when orders take longer than this\n/reconnect - open a fresh connection to Polymarket\n/cancelmode batch|single - which way the bot cancels\n/mintest 2 - try one real 2-share maker order at 1c, cancelled at once: does Polymarket take it?\n/rules - show the size and test rules\n/help")
+        "/behind on|off|2 - never be the best bid (bid 1c, or 2c, under everyone else)\n/fillpause 2|off - after a fill, no new entry on that side for 2 s\n/reprice 2|off - move a resting order only when the price it wants is 2c away (fewer orders in flight)\n/size 10 - shares per order (never below the market's own minimum)\n/speedtest - how fast Polymarket is right now (3 real 1c orders, cancelled at once)\n/maxlag 0.5 - pause entries when orders take longer than this\n/reconnect - open a fresh connection to Polymarket\n/cancelmode batch|single - which way the bot cancels\n/slowmargin on|off - bid further under fair when real orders are slow\n/slowguard on|off - pull orders on a 1bp jump when real orders are slow\n/paperspeed real|fixed - paper orders take as long as real ones (real) or always the same (fixed)\n/livehours 0-9|off - real orders only in these Toronto hours\n/speedhours - real order speed by hour\n/mintest 2 - try one real 2-share maker order at 1c, cancelled at once: does Polymarket take it?\n/rules - show the size and test rules\n/help")
 
 
 def load_state():
@@ -1528,6 +1588,11 @@ def load_state():
             RUN.min_tested = float(j["min_tested"])
         if j.get("lat_stop"):
             RUN.lat_stop = float(j["lat_stop"])
+        for k in ("slow_margin", "slow_guard", "paper_real_speed"):
+            if k in j:
+                setattr(RUN, k, bool(j[k]))
+        if "live_hours" in j:
+            RUN.live_hours = j["live_hours"] or ""
         if j.get("cancel_mode") in ("batch", "single"):
             RUN.cancel_mode = j["cancel_mode"]
         if "size" in j:
@@ -1541,7 +1606,7 @@ def load_state():
 def save_state():
     try:
         with open(STATE_PATH, "w") as f:
-            json.dump({"paused": RUN.manual_pause, "stop": RUN.halt, "live_on": RUN.live_on, "behind_bid": RUN.behind_bid, "fill_pause": RUN.fill_pause, "reprice": RUN.reprice, "paper_too": RUN.paper_too, "min_tested": RUN.min_tested, "lat_stop": RUN.lat_stop, "cancel_mode": RUN.cancel_mode, "size": RUN.size, "cap": RUN.cap, "t": time.time()}, f)
+            json.dump({"paused": RUN.manual_pause, "stop": RUN.halt, "live_on": RUN.live_on, "behind_bid": RUN.behind_bid, "fill_pause": RUN.fill_pause, "reprice": RUN.reprice, "paper_too": RUN.paper_too, "min_tested": RUN.min_tested, "lat_stop": RUN.lat_stop, "cancel_mode": RUN.cancel_mode, "slow_margin": RUN.slow_margin, "slow_guard": RUN.slow_guard, "paper_real_speed": RUN.paper_real_speed, "live_hours": RUN.live_hours, "size": RUN.size, "cap": RUN.cap, "t": time.time()}, f)
     except Exception as e:
         err("state", e)
 
@@ -1550,7 +1615,13 @@ def rules_line():
     mm = RUN.min_tested or RUN.market_min
     used = max(RUN.size, mm) if mm else RUN.size
     note = f" - the minimum {'Polymarket accepted in /mintest' if RUN.min_tested else 'this market lists'} is {mm:g}, so it orders {used:g}" if mm and RUN.size < mm else ""
-    return (f"cancels: {RUN.cancel_mode} | pause when orders slower than {RUN.lat_stop:g} s | order size {RUN.size:g} shares (about ${used * 0.5:.2f} at 50c){note}, most lopsided {RUN.cap:g} | "
+    L = lat_now()
+    slow = (f"real orders now {secs(L)}" if L is not None else "real order speed not known yet") + \
+           f" | slow-time margin {'ON (+' + str(slow_extra()) + 'c now)' if RUN.slow_margin else 'off'}" + \
+           f" | slow-time 1bp guard {'ON' if RUN.slow_guard else 'off'}" + \
+           f" | paper speed {'= real' if RUN.paper_real_speed else 'fixed ' + str(SIM_LAT) + ' s'}" + \
+           f" | real orders {'only ' + RUN.live_hours + 'h Toronto' + ('' if in_live_hours() else ' (outside now: paper only)') if RUN.live_hours else 'any hour'}"
+    return (f"{slow}\ncancels: {RUN.cancel_mode} | pause when orders slower than {RUN.lat_stop:g} s | order size {RUN.size:g} shares (about ${used * 0.5:.2f} at 50c){note}, most lopsided {RUN.cap:g} | "
             f"test rules: reprice {'only when ' + str(RUN.reprice) + 'c away' if RUN.reprice > 1 else 'every 1c'} | behind best bid {'ON (' + str(RUN.behind_bid) + 'c under)' if RUN.behind_bid else 'off'} | "
             f"pause after a fill {str(RUN.fill_pause) + 's' if RUN.fill_pause else 'off'}")
 
@@ -1788,6 +1859,31 @@ def handle_cmd(text):
         POOL.submit(speed_report)
     elif cmd == "/reconnect":
         POOL.submit(lambda: tg(reconnect("asked from Telegram")))
+    elif cmd in ("/slowmargin", "/slowguard"):
+        k = "slow_margin" if cmd == "/slowmargin" else "slow_guard"
+        if arg in ("on", "off"):
+            setattr(RUN, k, arg == "on"); save_state(); EV.set(); event("tg-" + cmd[1:], arg)
+        tg(rules_line())
+    elif cmd == "/paperspeed":
+        if arg in ("real", "fixed"):
+            RUN.paper_real_speed = arg == "real"; save_state(); event("tg-paperspeed", arg)
+        tg(rules_line() + "\n/paperspeed real = paper orders take as long as real ones are taking now · /paperspeed fixed = always " + str(SIM_LAT) + " s")
+    elif cmd == "/livehours":
+        if arg == "off":
+            RUN.live_hours = ""
+        elif arg:
+            try:
+                a, b = (int(x) for x in arg.split("-"))
+                if not (0 <= a <= 23 and 1 <= b <= 24 and a != b):
+                    raise ValueError
+                RUN.live_hours = f"{a}-{b}"
+            except ValueError:
+                tg("use /livehours 0-9 (Toronto hours when real orders are allowed; outside them the bot trades on paper) or /livehours off")
+                return
+        save_state(); event("tg-livehours", RUN.live_hours or "off")
+        tg(rules_line() + "\n(takes effect from the next market)")
+    elif cmd == "/speedhours":
+        POOL.submit(lambda: tg(speed_hours_text()))
     elif cmd == "/cancelmode":
         if arg in ("batch", "single"):
             RUN.cancel_mode = arg
@@ -1950,6 +2046,25 @@ def startup_checks():
         tg(f"could not connect to Polymarket for trading: {api_error_text(e)} - running as dry run")
 
 
+def speed_hours_text(days=7):
+    """real order speed by Toronto hour, from the database (last `days` days)"""
+    con = sqlite3.connect(DB_FILE[0], timeout=30)
+    rows = con.execute("select t_sent, t_resp from orders where live=1 and id not like 'dry%' and t_sent is not null and t_resp is not null and t_sent>?",
+                       (time.time() - days * 86400,)).fetchall()
+    con.close()
+    by = {}
+    for a, b in rows:
+        by.setdefault(datetime.fromtimestamp(a, TOR).hour, []).append(b - a)
+    if not by:
+        return "no real orders in the database yet"
+    L = [f"real order speed by hour (Toronto), last {days} days - middle / slowest 10% / orders:"]
+    for h in sorted(by):
+        x = by[h]
+        tag = "fast" if med(x) < 0.25 else ("ok" if med(x) < 0.5 else "SLOW")
+        L.append(f"{h:02d}:00  {med(x):.2f} s / {pct(x, 0.9):.2f} s / {len(x)}  {tag}")
+    return "\n".join(L)
+
+
 def speed_report():
     """/speedtest: how fast is Polymarket right now? Times plain requests, signed requests and (if real orders are possible) 3 real 1c orders."""
     L = []
@@ -2066,6 +2181,7 @@ def cancel_compare(tok):
             ps.append(t1 - t0); xs.append(t2 - t1)
             time.sleep(0.3)
         out[name] = (med(ps), med(xs))
+        RUN.probe = (time.time(), med(ps))
     return out
 
 
@@ -2094,6 +2210,7 @@ def speed_test(tok):
             posts.append(t1 - t0)
             cxs.append(t2 - t1)
         time.sleep(0.3)
+    RUN.probe = (time.time(), med(posts))
     return med(posts), med(cxs)
 
 
