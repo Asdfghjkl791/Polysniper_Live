@@ -51,7 +51,7 @@ from zoneinfo import ZoneInfo
 import requests
 import websocket
 
-VERSION = "2.8"
+VERSION = "2.9"
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s", stream=sys.stdout)
 log = logging.getLogger("mm")
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -471,6 +471,11 @@ class RUN:
     behind_bid = BEHIND_BID
     reprice = REPRICE
     paper_too = PAPER_TOO
+    lat_stop = LAT_STOP              # pause entries when the median of the last 10 orders is slower than this (Telegram /maxlag)
+    ping = deque(maxlen=600)         # (t, seconds) plain request to Polymarket's order server every 4 s: the connection itself
+    hb_lat = deque(maxlen=600)       # (t, seconds) signed heartbeat request every 5 s: connection + Polymarket's account servers
+    reconnects = 0
+    last_reconnect = 0.0
     min_tested = None                # smallest maker order Polymarket accepted in /mintest (overrides the listed minimum)
     kept = 0                         # times a resting order was left where it was instead of being moved by 1c
     size = SIZE
@@ -795,7 +800,9 @@ def quote(m, now):
             if (lv is not None and target > 0 and RUN.reprice > 1 and abs(lv["px"] - target) < RUN.reprice
                     and abs(lv["size"] - size) < 1e-9
                     and not (RUN.behind_bid and lv["px"] >= best_other_bid(b, lv, m.live))):
-                RUN.kept += 1               # close enough: leave it resting rather than cancel and send a new one
+                if not lv.get("kept"):      # close enough: leave it resting rather than cancel and send a new one
+                    lv["kept"] = True
+                    RUN.kept += 1
                 continue
             if lv is not None:
                 lv["state"] = "dying"
@@ -1192,7 +1199,7 @@ def control_worker():
                 why = RUN.why if RUN.why.startswith("paused") else "paused"
             else:
                 recent = [x[1] for x in RUN.post_lat if now - x[0] < 120][-10:]
-                if len(recent) >= 10 and med(recent) > LAT_STOP:
+                if len(recent) >= 10 and med(recent) > RUN.lat_stop:
                     RUN.pause_until = now + 60
                     why = f"paused 60s: orders are slow (median {med(recent):.2f}s)"
                     event("slow", why)
@@ -1218,6 +1225,7 @@ def heartbeat_worker():
         t0 = time.time()
         try:
             r = clob().post_heartbeat(hb) or {}
+            RUN.hb_lat.append((time.time(), time.time() - t0))
             hb = str(r.get("heartbeat_id") or hb)
             RUN.hb_ok += 1
         except Exception as e:
@@ -1233,12 +1241,43 @@ def heartbeat_worker():
         time.sleep(max(0.5, 5.0 - (time.time() - t0)))
 
 
+def reconnect(reason):
+    """open a fresh connection to Polymarket and switch to it (the old one is closed a little later, once anything in flight is done)"""
+    try:
+        import httpx
+        import py_clob_client_v2.http_helpers.helpers as hh
+        old = hh._http_client
+        new = httpx.Client(http2=True)
+        t0 = time.time()
+        new.get(f"{CLOB_BASE}/ok")                       # open and warm it before anything uses it
+        first = time.time() - t0
+        t0 = time.time()
+        new.get(f"{CLOB_BASE}/ok")
+        hh._http_client = new
+        RUN.reconnects += 1
+        RUN.last_reconnect = time.time()
+        threading.Timer(15, old.close).start()
+        msg = f"new connection to Polymarket ({reason}): opening it took {first * 1000:.0f} ms, a request on it now takes {(time.time() - t0) * 1000:.0f} ms"
+        event("reconnect", msg)
+        return msg
+    except Exception as e:
+        err("reconnect", e)
+        return f"could not open a new connection: {str(e)[:120]}"
+
+
 def keepwarm_worker():
-    """a tiny request every few seconds so the connection to Polymarket never goes cold (a cold one costs 1-4 s on the next order)"""
+    """a tiny request every few seconds so the connection to Polymarket never goes cold (a cold one costs 1-4 s on the next order).
+    It is timed: that is the speed of the connection itself, with no order involved. A connection that stays slow is replaced."""
     while not STOP.is_set():
         time.sleep(4)
         try:
+            t0 = time.time()
             clob().get_ok()
+            now = time.time()
+            RUN.ping.append((now, now - t0))
+            last = [x[1] for x in RUN.ping if now - x[0] < 30][-5:]
+            if len(last) >= 5 and min(last) > 0.4 and now - RUN.last_reconnect > 300:
+                tg(f"connection to Polymarket is slow (last 5 plain requests all over 0.4 s). " + reconnect("slow connection"))
         except Exception as e:
             err("keepwarm", e)
 
@@ -1252,9 +1291,11 @@ def lat_line():
     js = [x[1] for x in RUN.jump_lat if now - x[0] < 1800 and not x[3]]
     jf = [x[2] for x in RUN.jump_lat if now - x[0] < 1800 and x[3]]
     lg = [x[1] for x in PX.lag if now - x[0] < 1800]
+    pg = [x[1] for x in RUN.ping if now - x[0] < 1800]
+    hbl = [x[1] for x in RUN.hb_lat if now - x[0] < 1800]
     jc = [x[2] for x in RUN.jump_lat if now - x[0] < 1800]
     f = lambda xs: f"{med(xs) * 1000:.0f}/{pct(xs, 0.9) * 1000:.0f}ms" if xs else "-"
-    return f"order {f(p)} (of which our own work {f(sg)}), cancel {f(c)}, seen on websocket {f(w)} | Binance price age {f(lg)} | jump -> pulled (confirmed) {f(jc)} (n={len(jc)}; resting orders: cancel sent {f(js)}; {len(jf)} were still on their way when the jump hit) [median/90th pct, last 30 min, n={len(p)}]"
+    return f"order {f(p)} (of which our own work {f(sg)}), cancel {f(c)}, seen on websocket {f(w)} | Polymarket connection: plain request {f(pg)}, signed request {f(hbl)} | Binance price age {f(lg)} | jump -> pulled (confirmed) {f(jc)} (n={len(jc)}; resting orders: cancel sent {f(js)}; {len(jf)} were still on their way when the jump hit) [median/90th pct, last 30 min, n={len(p)}]"
 
 
 def summary(title="status"):
@@ -1291,7 +1332,7 @@ HELP = ("commands:\n/status - where things stand\n/live off - no real orders; ke
         "/live - show the switches\n/pause - no new entries (what is held is still paired off)\n/resume - continue after /pause\n"
         "/stop - stop everything, paper included\n/start - continue after /stop\n/balance - cash and positions in the wallet\n/diag - check location, connection, keys, balance and signing (sends no order)\n/db - send the database file (every order and fill, with timings)\n/livedata [today] - live results + live markets and fills as CSV files\n/paperdata [today] - the same for paper\n"
         "/live on|off - real orders on or off (off = paper only)\n/paper on|off - while real orders are on, also run a paper bot in the same markets\n"
-        "/behind on|off|2 - never be the best bid (bid 1c, or 2c, under everyone else)\n/fillpause 2|off - after a fill, no new entry on that side for 2 s\n/reprice 2|off - move a resting order only when the price it wants is 2c away (fewer orders in flight)\n/size 10 - shares per order (never below the market's own minimum)\n/mintest 2 - try one real 2-share maker order at 1c, cancelled at once: does Polymarket take it?\n/rules - show the size and test rules\n/help")
+        "/behind on|off|2 - never be the best bid (bid 1c, or 2c, under everyone else)\n/fillpause 2|off - after a fill, no new entry on that side for 2 s\n/reprice 2|off - move a resting order only when the price it wants is 2c away (fewer orders in flight)\n/size 10 - shares per order (never below the market's own minimum)\n/speedtest - how fast Polymarket is right now (3 real 1c orders, cancelled at once)\n/maxlag 0.5 - pause entries when orders take longer than this\n/reconnect - open a fresh connection to Polymarket\n/mintest 2 - try one real 2-share maker order at 1c, cancelled at once: does Polymarket take it?\n/rules - show the size and test rules\n/help")
 
 
 def load_state():
@@ -1307,6 +1348,8 @@ def load_state():
             RUN.paper_too = bool(j["paper_too"])
         if j.get("min_tested"):
             RUN.min_tested = float(j["min_tested"])
+        if j.get("lat_stop"):
+            RUN.lat_stop = float(j["lat_stop"])
         if "size" in j:
             RUN.size, RUN.cap = float(j["size"]), float(j["cap"])
         if RUN.manual_pause or RUN.halt or not RUN.live_on:
@@ -1318,7 +1361,7 @@ def load_state():
 def save_state():
     try:
         with open(STATE_PATH, "w") as f:
-            json.dump({"paused": RUN.manual_pause, "stop": RUN.halt, "live_on": RUN.live_on, "behind_bid": RUN.behind_bid, "fill_pause": RUN.fill_pause, "reprice": RUN.reprice, "paper_too": RUN.paper_too, "min_tested": RUN.min_tested, "size": RUN.size, "cap": RUN.cap, "t": time.time()}, f)
+            json.dump({"paused": RUN.manual_pause, "stop": RUN.halt, "live_on": RUN.live_on, "behind_bid": RUN.behind_bid, "fill_pause": RUN.fill_pause, "reprice": RUN.reprice, "paper_too": RUN.paper_too, "min_tested": RUN.min_tested, "lat_stop": RUN.lat_stop, "size": RUN.size, "cap": RUN.cap, "t": time.time()}, f)
     except Exception as e:
         err("state", e)
 
@@ -1560,6 +1603,22 @@ def handle_cmd(text):
             return
         save_state(); EV.set(); event("tg-reprice", str(RUN.reprice))
         tg("from now: " + rules_line())
+    elif cmd == "/speedtest":
+        tg("testing the speed to Polymarket, about 10 seconds...")
+        POOL.submit(speed_report)
+    elif cmd == "/reconnect":
+        POOL.submit(lambda: tg(reconnect("asked from Telegram")))
+    elif cmd == "/maxlag":
+        try:
+            v = float(arg)
+            if not 0.15 <= v <= 5:
+                raise ValueError
+        except ValueError:
+            tg(f"use /maxlag 0.5 (seconds, 0.15 to 5): entries pause for 60 s when the middle one of the last 10 orders took longer. Now {RUN.lat_stop:g} s")
+            return
+        RUN.lat_stop = v
+        save_state(); event("tg-maxlag", f"{v:g}")
+        tg(f"from now: entries pause for 60 s whenever the middle one of the last 10 orders took longer than {v:g} s")
     elif cmd == "/mintest":
         try:
             v = float(arg or 2)
@@ -1701,6 +1760,50 @@ def startup_checks():
         LIVE = False
         event("no-trading", f"could not connect for trading ({api_error_text(e)}); running as DRY RUN")
         tg(f"could not connect to Polymarket for trading: {api_error_text(e)} - running as dry run")
+
+
+def speed_report():
+    """/speedtest: how fast is Polymarket right now? Times plain requests, signed requests and (if real orders are possible) 3 real 1c orders."""
+    L = []
+    try:
+        ts = []
+        for _ in range(5):
+            t0 = time.time()
+            requests.get(f"{CLOB_BASE}/time", timeout=10)
+            ts.append(time.time() - t0)
+            time.sleep(0.2)
+        L.append(f"a brand-new connection each time (slowest way): {med(ts) * 1000:.0f} ms")
+    except Exception as e:
+        L.append(f"new connection: FAILED {str(e)[:80]}")
+    if not LIVE:
+        tg("speed now:\n" + "\n".join(L) + "\n(order test needs LIVE_ENABLED=on)")
+        return
+    try:
+        c = clob()
+        ts = []
+        for _ in range(5):
+            t0 = time.time()
+            c.get_ok()
+            ts.append(time.time() - t0)
+            time.sleep(0.2)
+        L.append(f"plain request on the bot's open connection: {med(ts) * 1000:.0f} ms (fastest {min(ts) * 1000:.0f})")
+        t0 = time.time()
+        balance()
+        L.append(f"signed request (balance): {(time.time() - t0) * 1000:.0f} ms")
+        cur = MK.get((window(time.time()), 1)) or MK.get((window(time.time()), 0))
+        if cur:
+            p, x = speed_test(cur.tok[0])
+            L.append(f"real orders (5 shares at 1c, cancelled at once): placing {p * 1000:.0f} ms, cancelling {x * 1000:.0f} ms")
+            verdict = "FAST - good to trade" if p < 0.25 else ("OK" if p < 0.5 else "SLOW - Polymarket is taking long to accept orders right now; better to wait")
+            L.append(verdict)
+        else:
+            L.append("order test skipped: no market open yet")
+    except Exception as e:
+        L.append(f"FAILED: {api_error_text(e)}")
+    recent = [x[1] for x in RUN.post_lat if time.time() - x[0] < 1800]
+    if recent:
+        L.append(f"the bot's own last {len(recent)} orders: middle {med(recent) * 1000:.0f} ms")
+    tg("speed now:\n" + "\n".join(L))
 
 
 def min_test(n):
