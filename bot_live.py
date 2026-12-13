@@ -37,6 +37,7 @@ Railway variables (same names as the 50secmaker bot where they overlap)
     TG_SUMMARY_MIN       120    minutes between Telegram summaries (0 = off)
     DB_PATH              /data/mm_live.db  (put it on a volume)
     FILL_PAUSE           0      seconds; after a fill, no NEW entry on that side for this long (0 = off; pairing off is never blocked)
+    BEHIND_BID           0      1 = never be the best bid (bid 1c under everyone else's best); Telegram /behind changes it
     BN_SECOND            on     second Binance connection; whichever delivers a price first is used
 """
 import os, sys, time, json, math, sqlite3, threading, logging, signal, queue
@@ -47,7 +48,7 @@ from zoneinfo import ZoneInfo
 import requests
 import websocket
 
-VERSION = "2.1"
+VERSION = "2.2"
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s", stream=sys.stdout)
 log = logging.getLogger("mm")
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -72,6 +73,7 @@ TG_CHAT = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
 TG_SUMMARY_MIN = envf("TG_SUMMARY_MIN", 120)
 DB_PATH = os.environ.get("DB_PATH", "/data/mm_live.db")
 QUIET_SKIP_BP = envf("QUIET_SKIP_BP", 10)    # sit out a market if BTC moved less than this (bp, high-low) in the 5 min before it opens; 0 = off
+BEHIND_BID = int(envf("BEHIND_BID", 0))  # 1 = never be the best bid: bid at least 1c under the best bid of everyone else (0 = off)
 FILL_PAUSE = envf("FILL_PAUSE", 0)        # seconds: after a fill, no NEW entry on that same side for this long (pairing off is never blocked). 0 = off
 BN_SECOND = on_("BN_SECOND", "on")         # second Binance connection: whichever delivers a price first is used
 SIM_LAT = envf("SIM_LAT", 0.25)            # dry run only: pretend an order / cancel takes this long
@@ -156,10 +158,11 @@ def db_worker():
         kt real, official_start real, official_end real);
     create table if not exists events(ts real, kind text, note text);
     """)
-    try:
-        con.execute("alter table orders add column t_jump real")
-    except Exception:
-        pass
+    for sql in ("alter table orders add column t_jump real", "alter table markets add column rules text"):
+        try:
+            con.execute(sql)
+        except Exception:
+            pass
     con.commit()
     last = time.time()
     while True:
@@ -413,6 +416,7 @@ class Mkt:
         self.ws = None
         self.live = LIVE and RUN.live_on     # set when the market is opened: /live on|off takes effect from the next market
         self.fills = 0
+        self.rules = f"behind={RUN.behind_bid} fillpause={RUN.fill_pause:g}"   # the test rules this market started with
         self.last_fill = [0.0, 0.0]         # when each side was last filled
 
 
@@ -445,6 +449,8 @@ class RUN:
     ws_lat = deque(maxlen=400)       # decision -> seen on the user websocket
     fills_n = 0
     fills_run = 0
+    behind_bid = BEHIND_BID
+    fill_pause = FILL_PAUSE
     jump_lat = deque(maxlen=400)     # (t, jump -> cancel sent, jump -> cancel confirmed): orders pulled because of a jump
     post_err = 0
     post_ok = 0
@@ -668,6 +674,17 @@ def model_up(m, now):
     return ncdf(math.log(S / m.kt) / (sg * math.sqrt(max(20.0, tau - 40.0))))
 
 
+def best_other_bid(b, lv, live):
+    """the best bid of everyone else: our own resting order is taken out of the book first (live only; paper orders are not in it)"""
+    mine = {}
+    if live and lv is not None and lv["state"] == "live":
+        mine[lv["px"]] = max(0.0, lv["size"] - lv["matched"])
+    for p in sorted(b.bids, reverse=True):
+        if b.bids[p] - mine.get(p, 0.0) > 1e-6:
+            return p
+    return 0
+
+
 def book_ok(m, now):
     bu, bd = m.book
     return bu.bb > 0 and bu.ba < 100 and bd.bb > 0 and bd.ba < 100 and now - bu.ts < BOOK_STALE and now - bd.ts < BOOK_STALE
@@ -708,11 +725,15 @@ def quote(m, now):
             target, size = -1, SIZE
             inv_ok = (net < CAP) if s == 0 else (-net < CAP)
             deficit = (net < 0) if s == 0 else (net > 0)
-            entry_ok = in_time and zone and inv_ok and not guard and elapsed <= STOP_AT and not m.quiet and not (FILL_PAUSE > 0 and now - m.last_fill[s] < FILL_PAUSE) and RUN.entries_ok and not RUN.halt and not RUN.manual_pause and not (m.live and not RUN.live_on) and not STOP.is_set()
+            entry_ok = in_time and zone and inv_ok and not guard and elapsed <= STOP_AT and not m.quiet and not (RUN.fill_pause > 0 and now - m.last_fill[s] < RUN.fill_pause) and RUN.entries_ok and not RUN.halt and not RUN.manual_pause and not (m.live and not RUN.live_on) and not STOP.is_set()
             pair_ok = (not entry_ok) and deficit and in_time and zone and not guard and not RUN.halt and not (m.live and not RUN.live_on) and not STOP.is_set()
             if (entry_ok or pair_ok) and fu is not None:
                 f = (fu if s == 0 else 1.0 - fu) * 100.0
                 target = min(int(math.floor(f - MARGIN_C + 1e-9)), b.ba - 1)
+                if RUN.behind_bid > 0:
+                    top = best_other_bid(b, side.live, m.live)
+                    if top > 0:
+                        target = min(target, top - RUN.behind_bid)
                 if target < 2 or target > 97:
                     target = -1
                 if pair_ok:
@@ -998,6 +1019,7 @@ def discover_worker():
                 MK[o] = m
                 threading.Thread(target=market_ws, args=(m,), daemon=True).start()
                 db("insert or ignore into markets(o,cond,live) values(?,?,?)", (o, m.cond, int(m.live)))
+                db("update markets set rules=? where o=?", (m.rules, o))
             if len(tried) > 500:
                 tried.clear()
         except Exception as e:
@@ -1054,8 +1076,9 @@ def settle_worker():
             up = op[0] > op[1]
             pnl = (m.sh[0] if up else m.sh[1]) - m.cost[0] - m.cost[1]
             d = day_of(m.end)
-            db("insert or replace into markets values(?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (m.o, m.cond, int(m.live), m.sh[0], m.cost[0], m.sh[1], m.cost[1], "UP" if up else "DN", pnl, d, now,
-                                                                                    m.kt, meta.get("priceToBeat"), meta.get("finalPrice")))
+            db("insert or replace into markets(o,cond,live,up_sh,up_cost,dn_sh,dn_cost,result,pnl,day,settled,kt,official_start,official_end,rules) "
+               "values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (m.o, m.cond, int(m.live), m.sh[0], m.cost[0], m.sh[1], m.cost[1], "UP" if up else "DN", pnl, d, now,
+                                                         m.kt, meta.get("priceToBeat"), meta.get("finalPrice"), m.rules))
             with ST_LOCK:
                 for i in m.orders:
                     ORD.pop(i, None)
@@ -1204,7 +1227,9 @@ def report_worker():
 STATE_PATH = os.path.join(os.path.dirname(DB_PATH) or ".", "mm_live_state.json")
 HELP = ("commands:\n/status - where things stand\n/live off - no real orders; keeps trading on paper\n/live on - real orders again (only if LIVE_ENABLED=on in Railway)\n"
         "/live - show the switches\n/pause - no new entries (what is held is still paired off)\n/resume - continue after /pause\n"
-        "/stop - stop everything, paper included\n/start - continue after /stop\n/balance - cash and positions in the wallet\n/diag - check location, connection, keys, balance and signing (sends no order)\n/db - send the database file (every order and fill, with timings)\n/help")
+        "/stop - stop everything, paper included\n/start - continue after /stop\n/balance - cash and positions in the wallet\n/diag - check location, connection, keys, balance and signing (sends no order)\n/db - send the database file (every order and fill, with timings)\n"
+        "/paper on - paper only (same as /live off) · /paper off - real orders again\n"
+        "/behind on|off|2 - never be the best bid (bid 1c, or 2c, under everyone else)\n/fillpause 2|off - after a fill, no new entry on that side for 2 s\n/rules - show the test rules\n/help")
 
 
 def load_state():
@@ -1212,6 +1237,8 @@ def load_state():
         with open(STATE_PATH) as f:
             j = json.load(f)
         RUN.manual_pause, RUN.halt, RUN.live_on = bool(j.get("paused")), bool(j.get("stop")), bool(j.get("live_on", True))
+        if "behind_bid" in j:
+            RUN.behind_bid, RUN.fill_pause = int(j["behind_bid"]), float(j["fill_pause"])
         if RUN.manual_pause or RUN.halt or not RUN.live_on:
             log.info(f"kept from before the restart (Telegram): {'stopped' if RUN.halt else ''} {'paused' if RUN.manual_pause else ''} {'' if RUN.live_on else 'real orders off (paper only)'}")
     except Exception:
@@ -1221,9 +1248,14 @@ def load_state():
 def save_state():
     try:
         with open(STATE_PATH, "w") as f:
-            json.dump({"paused": RUN.manual_pause, "stop": RUN.halt, "live_on": RUN.live_on, "t": time.time()}, f)
+            json.dump({"paused": RUN.manual_pause, "stop": RUN.halt, "live_on": RUN.live_on, "behind_bid": RUN.behind_bid, "fill_pause": RUN.fill_pause, "t": time.time()}, f)
     except Exception as e:
         err("state", e)
+
+
+def rules_line():
+    return (f"test rules: behind best bid {'ON (' + str(RUN.behind_bid) + 'c under)' if RUN.behind_bid else 'off'} | "
+            f"pause after a fill {str(RUN.fill_pause) + 's' if RUN.fill_pause else 'off'}")
 
 
 def switch_line():
@@ -1233,7 +1265,7 @@ def switch_line():
         real = "real orders ON" if RUN.live_on else "real orders OFF (/live off) - paper only"
     st = "STOPPED (/start)" if RUN.halt else ("PAUSED (/resume)" if RUN.manual_pause else "running")
     pp = f" | paper today {RUN.paper_pnl:+.2f} over {RUN.paper_mk} markets" if LIVE and RUN.paper_mk else ""
-    return f"{real} | {st}{pp}"
+    return f"{real} | {st}{pp}\n{rules_line()}"
 
 
 def wallet_line():
@@ -1363,6 +1395,33 @@ def handle_cmd(text):
     elif cmd == "/start" and RUN.halt:
         RUN.halt = False; save_state(); EV.set(); event("tg-start")
         tg("started again. " + switch_line())
+    elif cmd == "/paper" and arg in ("on", "off"):
+        handle_cmd("/live " + ("off" if arg == "on" else "on"))
+    elif cmd == "/behind":
+        if arg in ("off", "0"):
+            RUN.behind_bid = 0
+        elif arg.isdigit() and 1 <= int(arg) <= 5:
+            RUN.behind_bid = int(arg)
+        elif arg == "on":
+            RUN.behind_bid = 1
+        else:
+            tg("use /behind on, /behind off, or /behind 2 (cents under the best bid)\n" + rules_line())
+            return
+        save_state(); EV.set(); event("tg-behind", str(RUN.behind_bid))
+        tg("from now: " + rules_line())
+    elif cmd == "/fillpause":
+        try:
+            v = 0.0 if arg in ("off", "") else float(arg)
+            if not 0 <= v <= 30:
+                raise ValueError
+        except ValueError:
+            tg("use /fillpause 2 (seconds) or /fillpause off\n" + rules_line())
+            return
+        RUN.fill_pause = v
+        save_state(); EV.set(); event("tg-fillpause", str(v))
+        tg("from now: " + rules_line())
+    elif cmd == "/rules":
+        tg(rules_line())
     elif cmd == "/live":
         tg(switch_line())
     elif cmd in ("/help", "/start"):
