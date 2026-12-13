@@ -21,7 +21,7 @@ Safety
     * daily loss limit, minimum balance, pause when orders get slow or keep failing, pause when the Binance feed is stale
     * Polymarket "heartbeat": if this process dies, Polymarket cancels its open orders by itself within ~15 s
     * on shutdown (SIGTERM) all its open orders are cancelled
-    * logs Polymarket's geoblock answer for this server at start (you are responsible for trading only where it is allowed)
+    * no location check at start; /diag shows it on demand
 
 Railway variables (same names as the 50secmaker bot where they overlap)
     POLY_PRIVATE_KEY, POLY_FUNDER, POLY_SIG_TYPE (default 1)      wallet. Never put these anywhere but Railway variables.
@@ -45,7 +45,7 @@ from zoneinfo import ZoneInfo
 import requests
 import websocket
 
-VERSION = "1.6"
+VERSION = "1.7"
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s", stream=sys.stdout)
 log = logging.getLogger("mm")
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -1273,36 +1273,12 @@ def on_term(sig, frm):
 
 def startup_checks():
     global LIVE
-    where = ""
     raw_le = os.environ.get("LIVE_ENABLED", "")
     log.info(f"LIVE_ENABLED in Railway = {raw_le!r} -> {'on' if LIVE else 'OFF (needs exactly on / true / yes / 1)'}")
     if not RUN.live_on:
         log.warning("Telegram /live off was saved from before the restart: real orders stay OFF until you send /live on")
         tg("note: /live off is still saved from before the restart, so real orders are off. Send /live on to turn them back on.")
-    for i in range(3):
-        try:
-            r = requests.get("https://polymarket.com/api/geoblock", timeout=10)
-            try:
-                g = r.json()
-            except Exception:
-                raise RuntimeError(f"HTTP {r.status_code}, not JSON: {r.text.strip()[:150]}")
-            RUN.blocked = bool(g.get("blocked"))
-            where = f"{g.get('country')}/{g.get('region')}"
-            log.info(f"geoblock check (Polymarket's location rule for this server): blocked={g.get('blocked')} country={g.get('country')} region={g.get('region')}")
-            break
-        except Exception as e:
-            err("geoblock", e)
-            time.sleep(2)
-    # A server that Polymarket says is blocked stays on paper (its orders would only be rejected).
-    # If the check itself could not be read, trade anyway and say so: Polymarket still refuses orders from a blocked server.
-    if LIVE and RUN.blocked is True:
-        LIVE = False
-        RUN.block_note = f"Polymarket's location check says this server's location ({where}) is restricted - move the Railway service to the same region as your other live bots"
-        event("no-trading", RUN.block_note + "; real orders are off, running as DRY RUN")
-        tg(RUN.block_note + ". Real orders are OFF - paper only until the server region is changed.")
-    elif LIVE and RUN.blocked is None:
-        event("geoblock-unknown", "location check could not be read; trading live anyway (Polymarket rejects orders from blocked servers)")
-        tg("warning: the location check could not be read, trading live anyway. If orders get rejected, check the Railway region.")
+    # no location check at start (/diag still shows it on demand)
     if not LIVE:
         log.info("DRY RUN: no real orders. Set LIVE_ENABLED=on to trade.")
         return
