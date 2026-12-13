@@ -36,6 +36,8 @@ Railway variables (same names as the 50secmaker bot where they overlap)
     TELEGRAM_TOKEN, TELEGRAM_CHAT_ID   optional alerts and summaries (send-only; it never reads messages)
     TG_SUMMARY_MIN       120    minutes between Telegram summaries (0 = off)
     DB_PATH              /data/mm_live.db  (put it on a volume)
+    FILL_PAUSE           0      seconds; after a fill, no NEW entry on that side for this long (0 = off; pairing off is never blocked)
+    BN_SECOND            on     second Binance connection; whichever delivers a price first is used
 """
 import os, sys, time, json, math, sqlite3, threading, logging, signal, queue
 from collections import deque
@@ -45,7 +47,7 @@ from zoneinfo import ZoneInfo
 import requests
 import websocket
 
-VERSION = "1.9"
+VERSION = "2.1"
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s", stream=sys.stdout)
 log = logging.getLogger("mm")
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -70,6 +72,8 @@ TG_CHAT = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
 TG_SUMMARY_MIN = envf("TG_SUMMARY_MIN", 120)
 DB_PATH = os.environ.get("DB_PATH", "/data/mm_live.db")
 QUIET_SKIP_BP = envf("QUIET_SKIP_BP", 10)    # sit out a market if BTC moved less than this (bp, high-low) in the 5 min before it opens; 0 = off
+FILL_PAUSE = envf("FILL_PAUSE", 0)        # seconds: after a fill, no NEW entry on that same side for this long (pairing off is never blocked). 0 = off
+BN_SECOND = on_("BN_SECOND", "on")         # second Binance connection: whichever delivers a price first is used
 SIM_LAT = envf("SIM_LAT", 0.25)            # dry run only: pretend an order / cancel takes this long
 
 # the strategy (identical to the paper bot's "B5 f40 po .5s tw q10" / "TWIN q10"; change only after testing on paper)
@@ -90,13 +94,18 @@ CLOB_BASE = "https://clob.polymarket.com"
 PM_WS = "wss://ws-subscriptions-clob.polymarket.com/ws/market"
 USER_WS = "wss://ws-subscriptions-clob.polymarket.com/ws/user"
 BN_WS = "wss://data-stream.binance.vision/stream?streams=btcusdt@bookTicker"
+BN_WS2 = "wss://stream.binance.com:9443/stream?streams=btcusdt@bookTicker"
+BN_LAG_WS = "wss://data-stream.binance.vision/ws/btcusdt@miniTicker"
 TOR = ZoneInfo("America/Toronto")
 day_of = lambda t: datetime.fromtimestamp(t, TOR).strftime("%Y-%m-%d")
 hm = lambda t: datetime.fromtimestamp(t, TOR).strftime("%H:%M:%S")
 
 STOP = threading.Event()
 EV = threading.Event()                      # "something changed, re-check the quotes"
-POOL = ThreadPoolExecutor(max_workers=12)
+POOL = ThreadPoolExecutor(max_workers=6)        # slow side jobs: Telegram, order checks, diagnostics
+POST_POOL = ThreadPoolExecutor(max_workers=6)   # new orders only
+CX_POOL = ThreadPoolExecutor(max_workers=6)     # cancels only - never queued behind orders or side jobs
+JUMPQ = queue.Queue()                           # jump pulls: sent by their own threads the moment a jump is seen
 _errs = {}
 
 
@@ -125,6 +134,7 @@ def ncdf(x):
 
 # ── database (written by its own thread, never in the hot path) ──────────────
 DBQ = queue.Queue()
+DB_FILE = [DB_PATH]
 
 
 def db_worker():
@@ -136,6 +146,7 @@ def db_worker():
     except Exception as e:
         log.warning(f"database at {DB_PATH} not usable ({e}); using ./mm_live.db")
         con = sqlite3.connect("mm_live.db")
+        DB_FILE[0] = "mm_live.db"
     con.execute("PRAGMA journal_mode=WAL")
     con.executescript("""
     create table if not exists orders(id text primary key, o int, side int, px int, size real, matched real default 0, status text, live int,
@@ -202,45 +213,98 @@ class PX:
     jump_t = 0.0                 # when the last 2bp jump arrived (bot's clock, same as COMBO's t0)
     jumps = 0
     msgs = 0
+    lock = threading.Lock()
+    last_u = 0                   # Binance's own update number: the same price arriving again on the other connection is dropped
+    wins = {}                    # connection name -> how many prices it delivered first
+    lag = deque(maxlen=4000)     # (t, seconds between Binance stamping a message and us receiving it)
 
 
-def binance_worker():
+def on_tick(name, d, now):
+    """one Binance best-bid/ask update. Returns True if it was new (not already delivered by the other connection)."""
+    mid = (float(d["b"]) + float(d["a"])) / 2
+    jumped = False
+    with PX.lock:
+        u = d.get("u")
+        if u is not None:
+            if u <= PX.last_u:
+                return False
+            PX.last_u = u
+        PX.msgs += 1
+        PX.wins[name] = PX.wins.get(name, 0) + 1
+        h = PX.h1
+        h.append((now, mid))
+        while h and now - h[0][0] > 1.0:
+            h.popleft()
+        PX.mid, PX.t = mid, now
+        if not PX.sec or now - PX.sec[-1][0] >= 1.0:
+            PX.sec.append((now, mid))
+        if len(h) > 1:
+            mv = (mid / h[0][1] - 1) * 1e4
+            if abs(mv) >= JUMP_BP and now > PX.pull_until - PULL_S + 1.0:
+                PX.jumps += 1
+                PX.pull_until = now + PULL_S
+                PX.jump_t = now
+                jumped = True
+    if jumped:
+        fast_pull(now)
+    EV.set()
+    return True
+
+
+def binance_worker(name="vis", url=BN_WS):
+    back = 0.5
     while not STOP.is_set():
+        ws = None
         try:
-            ws = websocket.create_connection(BN_WS, timeout=10)
+            ws = websocket.create_connection(url, timeout=10)
             ws.settimeout(10)
-            log.info("binance connected")
+            log.info(f"binance connected ({name})")
+            back = 0.5
             while not STOP.is_set():
                 raw = ws.recv()
                 if not raw:
                     continue
                 d = json.loads(raw).get("data")
-                if not d:
-                    continue
-                mid = (float(d["b"]) + float(d["a"])) / 2
-                now = time.time()
-                PX.msgs += 1
-                h = PX.h1
-                h.append((now, mid))
-                while h and now - h[0][0] > 1.0:
-                    h.popleft()
-                PX.mid, PX.t = mid, now
-                if not PX.sec or now - PX.sec[-1][0] >= 1.0:
-                    PX.sec.append((now, mid))
-                if len(h) > 1:
-                    mv = (mid / h[0][1] - 1) * 1e4
-                    if abs(mv) >= JUMP_BP and now > PX.pull_until - PULL_S + 1.0:
-                        PX.jumps += 1
-                        PX.pull_until = now + PULL_S
-                        PX.jump_t = now
-                EV.set()
+                if d:
+                    on_tick(name, d, time.time())
         except Exception as e:
-            err("binance", e)
+            err("binance_" + name, e)
         try:
-            ws.close()
+            if ws:
+                ws.close()
         except Exception:
             pass
-        time.sleep(0.5)
+        time.sleep(back)
+        back = min(30.0, back * 2)
+
+
+def binance_second_worker():
+    binance_worker("spot", BN_WS2)
+
+
+def feedlag_worker():
+    """measures how old Binance's messages are when they reach us (Binance stamps one message a second with its own clock)"""
+    while not STOP.is_set():
+        ws = None
+        try:
+            ws = websocket.create_connection(BN_LAG_WS, timeout=10)
+            ws.settimeout(10)
+            while not STOP.is_set():
+                raw = ws.recv()
+                if not raw:
+                    continue
+                d = json.loads(raw)
+                if d.get("E"):
+                    now = time.time()
+                    PX.lag.append((now, now - float(d["E"]) / 1000.0))
+        except Exception as e:
+            err("feedlag", e)
+        try:
+            if ws:
+                ws.close()
+        except Exception:
+            pass
+        time.sleep(5)
 
 
 def vol_worker():
@@ -349,6 +413,7 @@ class Mkt:
         self.ws = None
         self.live = LIVE and RUN.live_on     # set when the market is opened: /live on|off takes effect from the next market
         self.fills = 0
+        self.last_fill = [0.0, 0.0]         # when each side was last filled
 
 
 MK = {}                 # o -> Mkt (current and next)
@@ -378,6 +443,8 @@ class RUN:
     post_lat = deque(maxlen=400)     # (t, decision->answer seconds, sign seconds)
     cx_lat = deque(maxlen=400)
     ws_lat = deque(maxlen=400)       # decision -> seen on the user websocket
+    fills_n = 0
+    fills_run = 0
     jump_lat = deque(maxlen=400)     # (t, jump -> cancel sent, jump -> cancel confirmed): orders pulled because of a jump
     post_err = 0
     post_ok = 0
@@ -417,6 +484,12 @@ def apply_matched(m, od, new, src, exact=False):
         m.cost[s] += d * od["px"] / 100.0
         m.fills += 1
         RUN.day_fills += 1
+        if d > 0:
+            tnow = time.time()
+            RUN.fills_n += 1
+            if tnow - m.last_fill[s] < 2.0:
+                RUN.fills_run += 1            # filled again on the same side within 2 s: the price is running through us
+            m.last_fill[s] = tnow
         db("insert into fills values(?,?,?,?,?,?,?)", (time.time(), od["id"], m.o, s, od["px"], d, src))
         db("update orders set matched=? where id=?", (new, od["id"]))
         log.info(f"FILL {'Up' if s == 0 else 'Down'} {d:+.2f} @ {od['px']}c ({src}) | market {hm(m.o)} now Up {m.sh[0]:.2f} / Down {m.sh[1]:.2f}")
@@ -490,12 +563,52 @@ def do_post(m, s, px, size, t_dec, ctx):
                 err("order", RuntimeError(note))
     if ok and m.live:
         register_order(m, od)
-    if ok and (m.closed or STOP.is_set()):        # it landed after we stopped quoting this market: take it straight back
+    if ok and (m.closed or STOP.is_set() or time.time() < PX.pull_until):   # landed after we stopped quoting, or during a jump: take it straight back
         with m.lock:
+            if side.live is od:
+                side.live = None
             od["state"] = "dying"
             m.dying[oid] = time.time()
+            if time.time() < PX.pull_until and PX.jump_t:
+                od["t_jump"] = PX.jump_t
         do_cancel(m, [od], time.time())
     EV.set()
+
+
+def fast_pull(now):
+    """called by the Binance thread the instant a 2bp jump is seen: every resting order is marked as going and handed
+    to the jump-cancel threads at once (one request per market), without waiting for the quote loop or any queue"""
+    for m in list(MK.values()):
+        try:
+            with m.lock:
+                if m.closed:
+                    continue
+                ods = []
+                for side in m.sides:
+                    lv = side.live
+                    if lv is not None and lv["state"] == "live":
+                        lv["state"] = "dying"
+                        lv["t_cx"] = now
+                        lv["t_jump"] = now
+                        m.dying[lv["id"]] = now
+                        side.live = None
+                        ods.append(lv)
+            if ods:
+                JUMPQ.put((m, ods, now))
+        except Exception as e:
+            err("fast_pull", e)
+
+
+def jump_cancel_worker():
+    while not STOP.is_set():
+        try:
+            m, ods, t = JUMPQ.get(timeout=1)
+        except queue.Empty:
+            continue
+        try:
+            do_cancel(m, ods, t)
+        except Exception as e:
+            err("jump_cancel", e)
 
 
 def do_cancel(m, ods, t_dec):
@@ -595,7 +708,7 @@ def quote(m, now):
             target, size = -1, SIZE
             inv_ok = (net < CAP) if s == 0 else (-net < CAP)
             deficit = (net < 0) if s == 0 else (net > 0)
-            entry_ok = in_time and zone and inv_ok and not guard and elapsed <= STOP_AT and not m.quiet and RUN.entries_ok and not RUN.halt and not RUN.manual_pause and not (m.live and not RUN.live_on) and not STOP.is_set()
+            entry_ok = in_time and zone and inv_ok and not guard and elapsed <= STOP_AT and not m.quiet and not (FILL_PAUSE > 0 and now - m.last_fill[s] < FILL_PAUSE) and RUN.entries_ok and not RUN.halt and not RUN.manual_pause and not (m.live and not RUN.live_on) and not STOP.is_set()
             pair_ok = (not entry_ok) and deficit and in_time and zone and not guard and not RUN.halt and not (m.live and not RUN.live_on) and not STOP.is_set()
             if (entry_ok or pair_ok) and fu is not None:
                 f = (fu if s == 0 else 1.0 - fu) * 100.0
@@ -625,7 +738,7 @@ def quote(m, now):
             if target > 0 and not side.posting and now >= side.next_try:
                 side.posting = True
                 ctx = (round(f, 2), mid, b.bb, b.ba, round(m.end - now, 1), net if s == 0 else -net)
-                POOL.submit(do_post, m, s, target, size, now, ctx)
+                POST_POOL.submit(do_post, m, s, target, size, now, ctx)
         for i, t0 in list(m.dying.items()):          # a cancel that never got an answer: ask again
             if now - t0 > 1.0:
                 od = m.orders.get(i)
@@ -633,7 +746,7 @@ def quote(m, now):
                     m.dying[i] = now
                     cancel.append(od)
         if cancel:
-            POOL.submit(do_cancel, m, cancel, now)
+            CX_POOL.submit(do_cancel, m, cancel, now)
 
 
 def bias_worker():
@@ -900,7 +1013,7 @@ def close_market(m):
         left = [od for od in m.orders.values() if od["state"] in ("live", "dying")]
     MK.pop(m.o, None)
     if left and m.live:                                   # should be none (quotes stop 60 s before the end), but make sure
-        POOL.submit(do_cancel, m, left, time.time())
+        CX_POOL.submit(do_cancel, m, left, time.time())
     try:
         if m.ws:
             m.ws.close()
@@ -1053,9 +1166,10 @@ def lat_line():
     c = [x[1] for x in RUN.cx_lat if now - x[0] < 1800]
     w = [x[1] for x in RUN.ws_lat if now - x[0] < 1800]
     js = [x[1] for x in RUN.jump_lat if now - x[0] < 1800]
+    lg = [x[1] for x in PX.lag if now - x[0] < 1800]
     jc = [x[2] for x in RUN.jump_lat if now - x[0] < 1800]
     f = lambda xs: f"{med(xs) * 1000:.0f}/{pct(xs, 0.9) * 1000:.0f}ms" if xs else "-"
-    return f"order {f(p)} (of which our own work {f(sg)}), cancel {f(c)}, seen on websocket {f(w)} | jump -> cancel sent {f(js)}, jump -> pulled (confirmed) {f(jc)} (n={len(jc)}) [median/90th pct, last 30 min, n={len(p)}]"
+    return f"order {f(p)} (of which our own work {f(sg)}), cancel {f(c)}, seen on websocket {f(w)} | Binance price age {f(lg)} | jump -> cancel sent {f(js)}, jump -> pulled (confirmed) {f(jc)} (n={len(jc)}) [median/90th pct, last 30 min, n={len(p)}]"
 
 
 def summary(title="status"):
@@ -1064,7 +1178,8 @@ def summary(title="status"):
     pos = f" | open market: Up {cur.sh[0]:.2f} / Down {cur.sh[1]:.2f}" if cur else ""
     s = (f"{title} [{mode}] today {RUN.day_pnl:+.2f} over {RUN.day_mk} markets, {RUN.day_fills} fills{pos} | "
          f"balance {('$%.2f' % RUN.bal) if RUN.bal is not None else 'n/a'} | entries {'on' if RUN.entries_ok else 'OFF (' + RUN.why + ')'} | "
-         f"orders ok {RUN.post_ok}, rejected (price moved) {RUN.post_rej}, failed {RUN.post_err}, cancels {RUN.cancels} | speed: {lat_line()}")
+         f"orders ok {RUN.post_ok}, rejected (price moved) {RUN.post_rej}, failed {RUN.post_err}, cancels {RUN.cancels} | "
+         f"fills in a run (same side again within 2 s) {RUN.fills_run} of {RUN.fills_n} | speed: {lat_line()}")
     log.info("REPORT " + s)
     return s
 
@@ -1075,7 +1190,7 @@ def report_worker():
         time.sleep(600)
         try:
             s = summary()
-            log.info(f"REPORT feeds: binance {PX.msgs} msgs, {PX.jumps} guard pulls, vol {PX.sig * math.sqrt(31536000) * 100:.0f}%/yr | heartbeat ok {RUN.hb_ok} fail {RUN.hb_fail} | pending results {len(PENDING)}")
+            log.info(f"REPORT feeds: binance {PX.msgs} msgs (first to deliver: {dict(PX.wins)}), {PX.jumps} guard pulls, vol {PX.sig * math.sqrt(31536000) * 100:.0f}%/yr | heartbeat ok {RUN.hb_ok} fail {RUN.hb_fail} | pending results {len(PENDING)}")
             if TG_SUMMARY_MIN > 0 and time.time() - last_tg >= TG_SUMMARY_MIN * 60:
                 last_tg = time.time()
                 tg(s)
@@ -1089,7 +1204,7 @@ def report_worker():
 STATE_PATH = os.path.join(os.path.dirname(DB_PATH) or ".", "mm_live_state.json")
 HELP = ("commands:\n/status - where things stand\n/live off - no real orders; keeps trading on paper\n/live on - real orders again (only if LIVE_ENABLED=on in Railway)\n"
         "/live - show the switches\n/pause - no new entries (what is held is still paired off)\n/resume - continue after /pause\n"
-        "/stop - stop everything, paper included\n/start - continue after /stop\n/balance - cash and positions in the wallet\n/diag - check location, connection, keys, balance and signing (sends no order)\n/help")
+        "/stop - stop everything, paper included\n/start - continue after /stop\n/balance - cash and positions in the wallet\n/diag - check location, connection, keys, balance and signing (sends no order)\n/db - send the database file (every order and fill, with timings)\n/help")
 
 
 def load_state():
@@ -1187,6 +1302,26 @@ def diag_text():
     return "diagnosis:\n" + "\n".join(L)
 
 
+def send_db():
+    """a consistent copy of the database, zipped, sent as a Telegram file"""
+    try:
+        import gzip, tempfile
+        tmp = os.path.join(tempfile.gettempdir(), "mm_live_copy.db")
+        src = sqlite3.connect(DB_FILE[0], timeout=30)
+        dst = sqlite3.connect(tmp)
+        src.backup(dst)
+        dst.close()
+        src.close()
+        with open(tmp, "rb") as f:
+            data = gzip.compress(f.read())
+        r = requests.post(f"https://api.telegram.org/bot{TG_TOKEN}/sendDocument", data={"chat_id": TG_CHAT, "caption": f"MM-LIVE database, {len(data) / 1e6:.1f} MB"},
+                          files={"document": ("mm_live.db.gz", data)}, timeout=180)
+        if not (r.status_code == 200 and r.json().get("ok")):
+            tg(f"database not sent: {r.text[:150]}")
+    except Exception as e:
+        tg(f"database not sent: {str(e)[:150]}")
+
+
 def handle_cmd(text):
     parts = text.strip().lower().split()
     cmd, arg = parts[0].split("@")[0], (parts[1] if len(parts) > 1 else "")
@@ -1195,6 +1330,9 @@ def handle_cmd(text):
     elif cmd in ("/diag", "/check"):
         tg("running checks, about 10 seconds...")
         POOL.submit(lambda: tg(diag_text()))
+    elif cmd in ("/db", "/export"):
+        tg("sending the database...")
+        POOL.submit(send_db)
     elif cmd in ("/balance", "/wallet"):
         tg(wallet_line())
     elif cmd == "/pause":
@@ -1382,7 +1520,10 @@ def main():
     startup_checks()
     for row in db_query("select coalesce(sum(pnl),0), count(*) from markets where day=? and pnl is not null and live=? and (up_sh+dn_sh)>0", (RUN.day, int(LIVE))):
         RUN.day_pnl, RUN.day_mk = float(row[0] or 0), int(row[1] or 0)       # carry today's result over a restart
-    workers = [binance_worker, vol_worker, bias_worker, quote_worker, discover_worker, settle_worker, control_worker, report_worker]
+    workers = [binance_worker, vol_worker, bias_worker, quote_worker, discover_worker, settle_worker, control_worker, report_worker,
+               jump_cancel_worker, jump_cancel_worker, jump_cancel_worker, feedlag_worker]
+    if BN_SECOND:
+        workers.append(binance_second_worker)
     if LIVE:
         workers += [user_ws, keepwarm_worker] + ([heartbeat_worker] if HEARTBEAT else [])
     if TG_TOKEN and TG_CHAT:
