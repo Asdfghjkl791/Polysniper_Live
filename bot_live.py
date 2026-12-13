@@ -51,7 +51,7 @@ from zoneinfo import ZoneInfo
 import requests
 import websocket
 
-VERSION = "2.9"
+VERSION = "3.0"
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s", stream=sys.stdout)
 log = logging.getLogger("mm")
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -78,6 +78,7 @@ TG_CHAT = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
 TG_SUMMARY_MIN = envf("TG_SUMMARY_MIN", 120)
 DB_PATH = os.environ.get("DB_PATH", "/data/mm_live.db")
 QUIET_SKIP_BP = envf("QUIET_SKIP_BP", 10)    # sit out a market if BTC moved less than this (bp, high-low) in the 5 min before it opens; 0 = off
+CANCEL_MODE = os.environ.get("CANCEL_MODE", "batch").strip().lower()   # batch | single (Telegram /cancelmode)
 PAPER_TOO = on_("PAPER_TOO", "off")      # while real orders are on, also run a separate paper bot in the same markets (Telegram /paper on|off)
 REPRICE = int(envf("REPRICE", 1))       # move a resting order only when the price it wants is this many cents away (1 = every cent, as before)
 BEHIND_BID = int(envf("BEHIND_BID", 0))  # 1 = never be the best bid: bid at least 1c under the best bid of everyone else (0 = off)
@@ -117,6 +118,11 @@ CX_POOL = ThreadPoolExecutor(max_workers=6)     # cancels only - never queued be
 PAPER_POOL = ThreadPoolExecutor(max_workers=12)  # the paper bot's pretend orders and cancels: never in the live bot's way
 JUMPQ = queue.Queue()                           # jump pulls: sent by their own threads the moment a jump is seen
 _errs = {}
+
+
+def secs(x):
+    """a time in seconds as people read it: 0.04 s, 0.30 s, 2.50 s"""
+    return f"{x:.2f} s"
 
 
 def err(where, e):
@@ -476,6 +482,7 @@ class RUN:
     hb_lat = deque(maxlen=600)       # (t, seconds) signed heartbeat request every 5 s: connection + Polymarket's account servers
     reconnects = 0
     last_reconnect = 0.0
+    cancel_mode = CANCEL_MODE        # batch: one 'cancel these orders' request | single: one 'cancel this order' request per order, sent together
     min_tested = None                # smallest maker order Polymarket accepted in /mintest (overrides the listed minimum)
     kept = 0                         # times a resting order was left where it was instead of being moved by 1c
     size = SIZE
@@ -659,15 +666,37 @@ def jump_cancel_worker():
             err("jump_cancel", e)
 
 
+SINGLE_POOL = ThreadPoolExecutor(max_workers=8)
+
+
+def cancel_single(ids):
+    """one 'cancel this order' request per order, all sent at the same moment"""
+    from py_clob_client_v2 import OrderPayload
+    c = clob()
+    futs = {i: SINGLE_POOL.submit(c.cancel_order, OrderPayload(orderID=i)) for i in ids}
+    canceled, notc = [], {}
+    for i, fu in futs.items():
+        try:
+            r = fu.result(timeout=15) or {}
+            canceled += list(r.get("canceled") or [])
+            notc.update(r.get("not_canceled") or {})
+        except Exception as e:
+            notc[i] = api_error_text(e)
+    return canceled, notc
+
+
 def do_cancel(m, ods, t_dec):
     ids = [od["id"] for od in ods]
     canceled, notc = [], {}
     t_send = time.time()
     try:
         if m.live:
-            r = clob().cancel_orders(ids) or {}
-            canceled = list(r.get("canceled") or [])
-            notc = dict(r.get("not_canceled") or {})
+            if RUN.cancel_mode == "single" and len(ids) > 0:
+                canceled, notc = cancel_single(ids)
+            else:
+                r = clob().cancel_orders(ids) or {}
+                canceled = list(r.get("canceled") or [])
+                notc = dict(r.get("not_canceled") or {})
         else:
             time.sleep(SIM_LAT)
             canceled = ids
@@ -1257,7 +1286,7 @@ def reconnect(reason):
         RUN.reconnects += 1
         RUN.last_reconnect = time.time()
         threading.Timer(15, old.close).start()
-        msg = f"new connection to Polymarket ({reason}): opening it took {first * 1000:.0f} ms, a request on it now takes {(time.time() - t0) * 1000:.0f} ms"
+        msg = f"new connection to Polymarket ({reason}): opening it took {secs(first)}, a request on it now takes {secs(time.time() - t0)}"
         event("reconnect", msg)
         return msg
     except Exception as e:
@@ -1294,8 +1323,8 @@ def lat_line():
     pg = [x[1] for x in RUN.ping if now - x[0] < 1800]
     hbl = [x[1] for x in RUN.hb_lat if now - x[0] < 1800]
     jc = [x[2] for x in RUN.jump_lat if now - x[0] < 1800]
-    f = lambda xs: f"{med(xs) * 1000:.0f}/{pct(xs, 0.9) * 1000:.0f}ms" if xs else "-"
-    return f"order {f(p)} (of which our own work {f(sg)}), cancel {f(c)}, seen on websocket {f(w)} | Polymarket connection: plain request {f(pg)}, signed request {f(hbl)} | Binance price age {f(lg)} | jump -> pulled (confirmed) {f(jc)} (n={len(jc)}; resting orders: cancel sent {f(js)}; {len(jf)} were still on their way when the jump hit) [median/90th pct, last 30 min, n={len(p)}]"
+    f = lambda xs: f"{med(xs):.2f}/{pct(xs, 0.9):.2f} s" if xs else "-"
+    return f"order {f(p)} (of which our own work {f(sg)}), cancel {f(c)}, seen on websocket {f(w)} | Polymarket connection: plain request {f(pg)}, signed request {f(hbl)} | Binance price age {f(lg)} | jump -> pulled (confirmed) {f(jc)} (n={len(jc)}; resting orders: cancel sent {f(js)}; {len(jf)} were still on their way when the jump hit) [middle/slowest 10%, last 30 min, n={len(p)}]"
 
 
 def summary(title="status"):
@@ -1332,7 +1361,7 @@ HELP = ("commands:\n/status - where things stand\n/live off - no real orders; ke
         "/live - show the switches\n/pause - no new entries (what is held is still paired off)\n/resume - continue after /pause\n"
         "/stop - stop everything, paper included\n/start - continue after /stop\n/balance - cash and positions in the wallet\n/diag - check location, connection, keys, balance and signing (sends no order)\n/db - send the database file (every order and fill, with timings)\n/livedata [today] - live results + live markets and fills as CSV files\n/paperdata [today] - the same for paper\n"
         "/live on|off - real orders on or off (off = paper only)\n/paper on|off - while real orders are on, also run a paper bot in the same markets\n"
-        "/behind on|off|2 - never be the best bid (bid 1c, or 2c, under everyone else)\n/fillpause 2|off - after a fill, no new entry on that side for 2 s\n/reprice 2|off - move a resting order only when the price it wants is 2c away (fewer orders in flight)\n/size 10 - shares per order (never below the market's own minimum)\n/speedtest - how fast Polymarket is right now (3 real 1c orders, cancelled at once)\n/maxlag 0.5 - pause entries when orders take longer than this\n/reconnect - open a fresh connection to Polymarket\n/mintest 2 - try one real 2-share maker order at 1c, cancelled at once: does Polymarket take it?\n/rules - show the size and test rules\n/help")
+        "/behind on|off|2 - never be the best bid (bid 1c, or 2c, under everyone else)\n/fillpause 2|off - after a fill, no new entry on that side for 2 s\n/reprice 2|off - move a resting order only when the price it wants is 2c away (fewer orders in flight)\n/size 10 - shares per order (never below the market's own minimum)\n/speedtest - how fast Polymarket is right now (3 real 1c orders, cancelled at once)\n/maxlag 0.5 - pause entries when orders take longer than this\n/reconnect - open a fresh connection to Polymarket\n/cancelmode batch|single - which way the bot cancels\n/mintest 2 - try one real 2-share maker order at 1c, cancelled at once: does Polymarket take it?\n/rules - show the size and test rules\n/help")
 
 
 def load_state():
@@ -1350,6 +1379,8 @@ def load_state():
             RUN.min_tested = float(j["min_tested"])
         if j.get("lat_stop"):
             RUN.lat_stop = float(j["lat_stop"])
+        if j.get("cancel_mode") in ("batch", "single"):
+            RUN.cancel_mode = j["cancel_mode"]
         if "size" in j:
             RUN.size, RUN.cap = float(j["size"]), float(j["cap"])
         if RUN.manual_pause or RUN.halt or not RUN.live_on:
@@ -1361,7 +1392,7 @@ def load_state():
 def save_state():
     try:
         with open(STATE_PATH, "w") as f:
-            json.dump({"paused": RUN.manual_pause, "stop": RUN.halt, "live_on": RUN.live_on, "behind_bid": RUN.behind_bid, "fill_pause": RUN.fill_pause, "reprice": RUN.reprice, "paper_too": RUN.paper_too, "min_tested": RUN.min_tested, "lat_stop": RUN.lat_stop, "size": RUN.size, "cap": RUN.cap, "t": time.time()}, f)
+            json.dump({"paused": RUN.manual_pause, "stop": RUN.halt, "live_on": RUN.live_on, "behind_bid": RUN.behind_bid, "fill_pause": RUN.fill_pause, "reprice": RUN.reprice, "paper_too": RUN.paper_too, "min_tested": RUN.min_tested, "lat_stop": RUN.lat_stop, "cancel_mode": RUN.cancel_mode, "size": RUN.size, "cap": RUN.cap, "t": time.time()}, f)
     except Exception as e:
         err("state", e)
 
@@ -1370,7 +1401,7 @@ def rules_line():
     mm = RUN.min_tested or RUN.market_min
     used = max(RUN.size, mm) if mm else RUN.size
     note = f" - the minimum {'Polymarket accepted in /mintest' if RUN.min_tested else 'this market lists'} is {mm:g}, so it orders {used:g}" if mm and RUN.size < mm else ""
-    return (f"order size {RUN.size:g} shares (about ${used * 0.5:.2f} at 50c){note}, most lopsided {RUN.cap:g} | "
+    return (f"cancels: {RUN.cancel_mode} | pause when orders slower than {RUN.lat_stop:g} s | order size {RUN.size:g} shares (about ${used * 0.5:.2f} at 50c){note}, most lopsided {RUN.cap:g} | "
             f"test rules: reprice {'only when ' + str(RUN.reprice) + 'c away' if RUN.reprice > 1 else 'every 1c'} | behind best bid {'ON (' + str(RUN.behind_bid) + 'c under)' if RUN.behind_bid else 'off'} | "
             f"pause after a fill {str(RUN.fill_pause) + 's' if RUN.fill_pause else 'off'}")
 
@@ -1416,14 +1447,14 @@ def diag_text():
     t0 = time.time()
     try:
         r = requests.get("https://polymarket.com/api/geoblock", timeout=10)
-        L.append(f"1 location check: {r.text.strip()[:200]} ({(time.time() - t0) * 1000:.0f} ms)")
+        L.append(f"1 location check: {r.text.strip()[:200]} ({secs(time.time() - t0)})")
     except Exception as e:
         L.append(f"1 location check: FAILED {str(e)[:120]}")
     for name, url in (("2 order server", f"{CLOB_BASE}/ok"), ("3 order server clock", f"{CLOB_BASE}/time")):
         t1 = time.time()
         try:
             r = requests.get(url, timeout=10)
-            L.append(f"{name}: HTTP {r.status_code} {r.text.strip()[:60]} ({(time.time() - t1) * 1000:.0f} ms)")
+            L.append(f"{name}: HTTP {r.status_code} {r.text.strip()[:60]} ({secs(time.time() - t1)})")
         except Exception as e:
             L.append(f"{name}: FAILED {str(e)[:120]}")
     try:
@@ -1440,7 +1471,7 @@ def diag_text():
                 import py_clob_client_v2.client as cm
                 t1 = time.time()
                 o = c.create_order(oargs(cur.tok[0], price=0.01, size=MIN_ORDER, side="BUY"), PartialCreateOrderOptions(tick_size="0.01", neg_risk=False))
-                L.append(f"6 order signing: OK, {'v2' if cm._is_v2_order(o) else 'v1'} order signed locally in {(time.time() - t1) * 1000:.0f} ms (NOT sent)")
+                L.append(f"6 order signing: OK, {'v2' if cm._is_v2_order(o) else 'v1'} order signed locally in {secs(time.time() - t1)} (NOT sent)")
             else:
                 L.append("6 order signing: skipped (no market open yet)")
         except Exception as e:
@@ -1608,6 +1639,11 @@ def handle_cmd(text):
         POOL.submit(speed_report)
     elif cmd == "/reconnect":
         POOL.submit(lambda: tg(reconnect("asked from Telegram")))
+    elif cmd == "/cancelmode":
+        if arg in ("batch", "single"):
+            RUN.cancel_mode = arg
+            save_state(); event("tg-cancelmode", arg)
+        tg(f"cancels are sent as: {RUN.cancel_mode} ('batch' = one request for all, 'single' = one request per order, sent together). /cancelmode batch or single")
     elif cmd == "/maxlag":
         try:
             v = float(arg)
@@ -1753,7 +1789,7 @@ def startup_checks():
             toks = []
         if SPEED_TEST and len(toks) == 2:
             p, x = speed_test(str(toks[0]))
-            msg = f"speed test with real (far-away, cancelled) orders: placing an order takes {p * 1000:.0f} ms, cancelling {x * 1000:.0f} ms"
+            msg = f"speed test with real (far-away, cancelled) orders: placing an order takes {secs(p)}, cancelling {secs(x)}"
             event("speed-test", msg)
             tg(msg)
     except Exception as e:
@@ -1772,7 +1808,7 @@ def speed_report():
             requests.get(f"{CLOB_BASE}/time", timeout=10)
             ts.append(time.time() - t0)
             time.sleep(0.2)
-        L.append(f"a brand-new connection each time (slowest way): {med(ts) * 1000:.0f} ms")
+        L.append(f"a brand-new connection each time (slowest way): {secs(med(ts))}")
     except Exception as e:
         L.append(f"new connection: FAILED {str(e)[:80]}")
     if not LIVE:
@@ -1786,23 +1822,29 @@ def speed_report():
             c.get_ok()
             ts.append(time.time() - t0)
             time.sleep(0.2)
-        L.append(f"plain request on the bot's open connection: {med(ts) * 1000:.0f} ms (fastest {min(ts) * 1000:.0f})")
+        L.append(f"plain request on the bot's open connection: {secs(med(ts))} (fastest {secs(min(ts))})")
         t0 = time.time()
         balance()
-        L.append(f"signed request (balance): {(time.time() - t0) * 1000:.0f} ms")
+        L.append(f"signed request (balance): {secs(time.time() - t0)}")
         cur = MK.get((window(time.time()), 1)) or MK.get((window(time.time()), 0))
         if cur:
-            p, x = speed_test(cur.tok[0])
-            L.append(f"real orders (5 shares at 1c, cancelled at once): placing {p * 1000:.0f} ms, cancelling {x * 1000:.0f} ms")
-            verdict = "FAST - good to trade" if p < 0.25 else ("OK" if p < 0.5 else "SLOW - Polymarket is taking long to accept orders right now; better to wait")
-            L.append(verdict)
+            res = cancel_compare(cur.tok[0])
+            for name, (p, x) in res.items():
+                L.append(f"{name}: placing {secs(p)}, cancelling {secs(x)}")
+            best = min(res, key=lambda k: res[k][1])
+            pl = med([v[0] for v in res.values()])
+            cx = res[best][1]
+            L.append(f"fastest cancel: {best} - the bot uses '{RUN.cancel_mode}' (/cancelmode batch or single to change)")
+            worst = max(pl, cx)
+            L.append("FAST - good to trade" if worst < 0.25 else ("OK - tradeable, watch it" if worst < 0.5 else
+                     "SLOW - Polymarket is taking long with orders right now; better to wait"))
         else:
             L.append("order test skipped: no market open yet")
     except Exception as e:
         L.append(f"FAILED: {api_error_text(e)}")
     recent = [x[1] for x in RUN.post_lat if time.time() - x[0] < 1800]
     if recent:
-        L.append(f"the bot's own last {len(recent)} orders: middle {med(recent) * 1000:.0f} ms")
+        L.append(f"the bot's own last {len(recent)} orders: middle {secs(med(recent))}")
     tg("speed now:\n" + "\n".join(L))
 
 
@@ -1841,6 +1883,35 @@ def min_test(n):
             tg(f"REFUSED: Polymarket did not take a {n:g}-share maker order. Its answer: {msg}")
     except Exception as e:
         tg(f"size test failed: {api_error_text(e)}")
+
+
+def cancel_compare(tok):
+    """real 5-share orders at 1c (post-only, cannot fill), each cancelled at once, by each way of cancelling. 2 rounds each."""
+    from py_clob_client_v2 import OrderType, PartialCreateOrderOptions, OrderPayload
+    import py_clob_client_v2.client as cm
+    c = clob()
+    ways = {"cancel these orders (batch)": lambda oid: c.cancel_orders([oid]),
+            "cancel this order (single)": lambda oid: c.cancel_order(OrderPayload(orderID=oid))}
+    out = {}
+    for name, fn in ways.items():
+        ps, xs = [], []
+        for _ in range(2):
+            order = c.create_order(oargs(tok, price=0.01, size=MIN_ORDER, side="BUY"), PartialCreateOrderOptions(tick_size="0.01", neg_risk=False))
+            owner = c.creds.api_key or ""
+            payload = (cm.order_to_json_v2(order, owner, OrderType.GTC, True, False) if cm._is_v2_order(order) else cm.order_to_json_v1(order, owner, OrderType.GTC, True, False))
+            ser = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
+            headers = c._l2_headers("POST", cm.POST_ORDER, body=payload, serialized_body=ser)
+            t0 = time.time()
+            r = c._post(f"{c.host}{cm.POST_ORDER}", headers=headers, data=ser) or {}
+            t1 = time.time()
+            if not (isinstance(r, dict) and r.get("success") and r.get("orderID")):
+                raise RuntimeError(f"test order was not accepted: {str(r)[:150]}")
+            fn(r["orderID"])
+            t2 = time.time()
+            ps.append(t1 - t0); xs.append(t2 - t1)
+            time.sleep(0.3)
+        out[name] = (med(ps), med(xs))
+    return out
 
 
 def speed_test(tok):
