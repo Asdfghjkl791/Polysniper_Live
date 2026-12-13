@@ -51,7 +51,7 @@ from zoneinfo import ZoneInfo
 import requests
 import websocket
 
-VERSION = "3.0"
+VERSION = "3.1"
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s", stream=sys.stdout)
 log = logging.getLogger("mm")
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -61,6 +61,7 @@ logging.getLogger("py_clob_client_v2").setLevel(logging.CRITICAL)   # we log rej
 envf = lambda k, d: float(os.environ.get(k, d))
 on_ = lambda k, d: os.environ.get(k, d).strip().lower() in ("1", "true", "yes", "on")
 LIVE = on_("LIVE_ENABLED", "off")
+LIVE_SET = LIVE          # what Railway says, even if a check at start later turns real orders off
 POLY_PRIVATE_KEY = os.environ.get("POLY_PRIVATE_KEY", "").strip()
 POLY_FUNDER = os.environ.get("POLY_FUNDER", "").strip()
 POLY_SIG_TYPE = int(os.environ.get("POLY_SIG_TYPE", "1"))
@@ -356,6 +357,18 @@ _clob = None
 _clob_lock = threading.Lock()
 
 
+def widen_timeout():
+    """the Polymarket library gives up on a request after 5 s; a slow moment then loses the answer (and at start turned real orders off)"""
+    try:
+        import httpx
+        import py_clob_client_v2.http_helpers.helpers as hh
+        if not getattr(hh, "_mm_timeout", False):
+            hh._http_client = httpx.Client(http2=True, timeout=httpx.Timeout(15.0, connect=5.0))
+            hh._mm_timeout = True
+    except Exception as e:
+        err("timeout", e)
+
+
 def clob():
     global _clob
     with _clob_lock:
@@ -365,6 +378,7 @@ def clob():
             raise RuntimeError("POLY_PRIVATE_KEY is not set")
         if POLY_SIG_TYPE in (1, 2) and not POLY_FUNDER:
             raise RuntimeError("POLY_FUNDER (your Polymarket wallet address) is not set")
+        widen_timeout()
         from py_clob_client_v2 import ClobClient
         c = ClobClient(CLOB_BASE, chain_id=137, key=POLY_PRIVATE_KEY, signature_type=POLY_SIG_TYPE, funder=POLY_FUNDER or None)
         c.set_api_creds(c.create_or_derive_api_key())
@@ -1276,7 +1290,7 @@ def reconnect(reason):
         import httpx
         import py_clob_client_v2.http_helpers.helpers as hh
         old = hh._http_client
-        new = httpx.Client(http2=True)
+        new = httpx.Client(http2=True, timeout=httpx.Timeout(15.0, connect=5.0))
         t0 = time.time()
         new.get(f"{CLOB_BASE}/ok")                       # open and warm it before anything uses it
         first = time.time() - t0
@@ -1788,8 +1802,11 @@ def startup_checks():
             err("startup-cancel", e)
             toks = []
         if SPEED_TEST and len(toks) == 2:
-            p, x = speed_test(str(toks[0]))
-            msg = f"speed test with real (far-away, cancelled) orders: placing an order takes {secs(p)}, cancelling {secs(x)}"
+            try:                                   # a slow or failed speed test is reported, but no longer turns real orders off
+                p, x = speed_test(str(toks[0]))
+                msg = f"speed test with real (far-away, cancelled) orders: placing an order takes {secs(p)}, cancelling {secs(x)}"
+            except Exception as e:
+                msg = f"speed test at start did not finish ({api_error_text(e)}) - Polymarket may be slow; real orders stay as set. Try /speedtest"
             event("speed-test", msg)
             tg(msg)
     except Exception as e:
@@ -1811,8 +1828,8 @@ def speed_report():
         L.append(f"a brand-new connection each time (slowest way): {secs(med(ts))}")
     except Exception as e:
         L.append(f"new connection: FAILED {str(e)[:80]}")
-    if not LIVE:
-        tg("speed now:\n" + "\n".join(L) + "\n(order test needs LIVE_ENABLED=on)")
+    if not (LIVE_SET and POLY_PRIVATE_KEY):
+        tg("speed now:\n" + "\n".join(L) + "\n(order test needs LIVE_ENABLED=on and the keys in Railway)")
         return
     try:
         c = clob()
@@ -1850,7 +1867,7 @@ def speed_report():
 
 def min_test(n):
     """one real maker order of n shares at 1c (post-only, so it can never take), cancelled at once: does Polymarket accept that size?"""
-    if not LIVE:
+    if not (LIVE_SET and POLY_PRIVATE_KEY):
         tg("the size test needs real-order access (LIVE_ENABLED=on and keys in Railway)")
         return
     cur = MK.get((window(time.time()), 1)) or MK.get((window(time.time()), 0))
