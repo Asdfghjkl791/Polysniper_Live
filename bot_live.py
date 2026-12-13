@@ -49,7 +49,7 @@ from zoneinfo import ZoneInfo
 import requests
 import websocket
 
-VERSION = "2.4"
+VERSION = "2.5"
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s", stream=sys.stdout)
 log = logging.getLogger("mm")
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -89,7 +89,7 @@ STOP_AT = 0.4           # new entries only in the first 40% of the market
 START_S, END_S = 15, 60 # no quotes in the first 15 s and the last 60 s
 ZONE_LO, ZONE_HI = 15, 85
 JUMP_BP, PULL_S = 2.0, 3.0
-MIN_ORDER = 5.0         # Polymarket's minimum order size, shares
+MIN_ORDER = 5.0         # fallback minimum order size (shares) when Polymarket does not say; each market's own minimum is read when it opens
 FEED_STALE = 1.5        # seconds without a Binance price = stand aside
 BOOK_STALE = 5.0
 
@@ -419,6 +419,7 @@ class Mkt:
         self.ws = None
         self.live = LIVE and RUN.live_on     # set when the market is opened: /live on|off takes effect from the next market
         self.fills = 0
+        self.min_size = MIN_ORDER              # Polymarket's minimum order size for this market (from the market's own listing)
         self.rules = f"behind={RUN.behind_bid} fillpause={RUN.fill_pause:g} size={RUN.size:g}"   # the test rules this market started with
         self.last_fill = [0.0, 0.0]         # when each side was last filled
 
@@ -455,6 +456,7 @@ class RUN:
     behind_bid = BEHIND_BID
     size = SIZE
     cap = CAP
+    market_min = None                # the latest market's minimum order size, as Polymarket lists it
     fill_pause = FILL_PAUSE
     jump_lat = deque(maxlen=400)     # (t, jump -> cancel sent, jump -> cancel confirmed): orders pulled because of a jump
     post_err = 0
@@ -727,8 +729,9 @@ def quote(m, now):
         cancel = []
         for s in (0, 1):
             side, b = m.sides[s], m.book[s]
-            target, size = -1, RUN.size
-            inv_ok = (net < RUN.cap) if s == 0 else (-net < RUN.cap)
+            target, size = -1, max(RUN.size, m.min_size)
+            cap = RUN.cap if CAP_SET else max(RUN.cap, 3 * m.min_size)
+            inv_ok = (net < cap) if s == 0 else (-net < cap)
             deficit = (net < 0) if s == 0 else (net > 0)
             entry_ok = in_time and zone and inv_ok and not guard and elapsed <= STOP_AT and not m.quiet and not (RUN.fill_pause > 0 and now - m.last_fill[s] < RUN.fill_pause) and RUN.entries_ok and not RUN.halt and not RUN.manual_pause and not (m.live and not RUN.live_on) and not STOP.is_set()
             pair_ok = (not entry_ok) and deficit and in_time and zone and not guard and not RUN.halt and not (m.live and not RUN.live_on) and not STOP.is_set()
@@ -742,8 +745,8 @@ def quote(m, now):
                 if target < 2 or target > 97:
                     target = -1
                 if pair_ok:
-                    size = math.floor(min(RUN.size, abs(net)) * 100) / 100.0
-                    if size < MIN_ORDER:
+                    size = math.floor(min(max(RUN.size, m.min_size), abs(net)) * 100) / 100.0
+                    if size < m.min_size:
                         target = -1          # what is left to pair is under Polymarket's minimum order
             lv = side.live
             if lv is not None and lv["state"] != "live":
@@ -1014,6 +1017,13 @@ def discover_worker():
                 if len(toks) != 2:
                     continue
                 m = Mkt(o, mk0.get("conditionId"), str(toks[0]), str(toks[1]))
+                try:
+                    ms = float(mk0.get("orderMinSize") or 0)
+                    if 0 < ms <= 100:
+                        m.min_size = ms
+                except (TypeError, ValueError):
+                    pass
+                RUN.market_min = m.min_size
                 if m.live:
                     try:                                  # sign a throwaway order (never sent) so the first real one is not slowed by look-ups
                         from py_clob_client_v2 import OrderArgs, PartialCreateOrderOptions
@@ -1234,7 +1244,7 @@ HELP = ("commands:\n/status - where things stand\n/live off - no real orders; ke
         "/live - show the switches\n/pause - no new entries (what is held is still paired off)\n/resume - continue after /pause\n"
         "/stop - stop everything, paper included\n/start - continue after /stop\n/balance - cash and positions in the wallet\n/diag - check location, connection, keys, balance and signing (sends no order)\n/db - send the database file (every order and fill, with timings)\n/livedata [today] - live results + live markets and fills as CSV files\n/paperdata [today] - the same for paper\n"
         "/paper on - paper only (same as /live off) · /paper off - real orders again\n"
-        "/behind on|off|2 - never be the best bid (bid 1c, or 2c, under everyone else)\n/fillpause 2|off - after a fill, no new entry on that side for 2 s\n/size 10 - shares per order (5 is the minimum)\n/rules - show the size and test rules\n/help")
+        "/behind on|off|2 - never be the best bid (bid 1c, or 2c, under everyone else)\n/fillpause 2|off - after a fill, no new entry on that side for 2 s\n/size 10 - shares per order (never below the market's own minimum)\n/rules - show the size and test rules\n/help")
 
 
 def load_state():
@@ -1261,7 +1271,10 @@ def save_state():
 
 
 def rules_line():
-    return (f"order size {RUN.size:g} shares (about ${RUN.size * 0.5:.2f} at 50c), most lopsided {RUN.cap:g} | "
+    mm = RUN.market_min
+    used = max(RUN.size, mm) if mm else RUN.size
+    note = f" - Polymarket's minimum for this market is {mm:g}, so it orders {used:g}" if mm and RUN.size < mm else ""
+    return (f"order size {RUN.size:g} shares (about ${used * 0.5:.2f} at 50c){note}, most lopsided {RUN.cap:g} | "
             f"test rules: behind best bid {'ON (' + str(RUN.behind_bid) + 'c under)' if RUN.behind_bid else 'off'} | "
             f"pause after a fill {str(RUN.fill_pause) + 's' if RUN.fill_pause else 'off'}")
 
@@ -1470,10 +1483,10 @@ def handle_cmd(text):
     elif cmd == "/size":
         try:
             v = float(arg)
-            if not MIN_ORDER <= v <= MAX_SHARES:
+            if not 1 <= v <= MAX_SHARES:
                 raise ValueError
         except ValueError:
-            tg(f"use /size 10 (shares per order, {MIN_ORDER:g} to {MAX_SHARES:g}; MAX_SHARES in Railway raises the top)\n" + rules_line())
+            tg(f"use /size 10 (shares per order, 1 to {MAX_SHARES:g}; MAX_SHARES in Railway raises the top)\n" + rules_line())
             return
         RUN.size = v
         if not CAP_SET:
