@@ -45,7 +45,7 @@ from zoneinfo import ZoneInfo
 import requests
 import websocket
 
-VERSION = "1.3"
+VERSION = "1.4"
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s", stream=sys.stdout)
 log = logging.getLogger("mm")
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -85,6 +85,7 @@ FEED_STALE = 1.5        # seconds without a Binance price = stand aside
 BOOK_STALE = 5.0
 
 GAMMA = "https://gamma-api.polymarket.com"
+DATA_API = "https://data-api.polymarket.com"
 CLOB_BASE = "https://clob.polymarket.com"
 PM_WS = "wss://ws-subscriptions-clob.polymarket.com/ws/market"
 USER_WS = "wss://ws-subscriptions-clob.polymarket.com/ws/user"
@@ -1056,7 +1057,7 @@ def report_worker():
 STATE_PATH = os.path.join(os.path.dirname(DB_PATH) or ".", "mm_live_state.json")
 HELP = ("commands:\n/status - where things stand\n/live off - no real orders; keeps trading on paper\n/live on - real orders again (only if LIVE_ENABLED=on in Railway)\n"
         "/live - show the switches\n/pause - no new entries (what is held is still paired off)\n/resume - continue after /pause\n"
-        "/stop - stop everything, paper included\n/start - continue after /stop\n/help")
+        "/stop - stop everything, paper included\n/start - continue after /stop\n/balance - cash and positions in the wallet\n/help")
 
 
 def load_state():
@@ -1088,11 +1089,37 @@ def switch_line():
     return f"{real} | {st}{pp}"
 
 
+def wallet_line():
+    """read-only: cash in the wallet (needs the keys) and its Polymarket positions (public data). Places nothing."""
+    parts = []
+    try:
+        b = balance()
+        RUN.bal, RUN.bal_t = b, time.time()
+        parts.append(f"cash ${b:.2f}")
+    except Exception as e:
+        parts.append(f"cash n/a ({api_error_text(e)[:80]})")
+    if POLY_FUNDER:
+        try:
+            v = requests.get(f"{DATA_API}/v2/value", params={"user": POLY_FUNDER}, timeout=10).json().get("data") or {}
+            ps = requests.get(f"{DATA_API}/v2/positions", params={"user": POLY_FUNDER, "limit": 200}, timeout=10).json().get("data") or []
+            red = [x for x in ps if x.get("redeemable")]
+            opn = [x for x in ps if not x.get("redeemable") and float(x.get("current_size") or 0) > 0]
+            parts.append(f"positions worth ${float(v.get('value') or 0):.2f} ({len(opn)} open, {len(red)} finished worth "
+                         f"${sum(float(x.get('current_value') or 0) for x in red):.2f} waiting to be redeemed)")
+        except Exception as e:
+            parts.append(f"positions n/a ({str(e)[:60]})")
+    else:
+        parts.append("positions n/a (POLY_FUNDER not set)")
+    return "wallet: " + " | ".join(parts)
+
+
 def handle_cmd(text):
     parts = text.strip().lower().split()
     cmd, arg = parts[0].split("@")[0], (parts[1] if len(parts) > 1 else "")
     if cmd == "/status":
-        tg(summary() + "\n" + switch_line())
+        tg(summary() + "\n" + switch_line() + "\n" + wallet_line())
+    elif cmd in ("/balance", "/wallet"):
+        tg(wallet_line())
     elif cmd == "/pause":
         RUN.manual_pause = True; save_state(); EV.set(); event("tg-pause")
         tg("paused: no new entries. What is already held is still paired off. /resume to continue.")
