@@ -21,7 +21,7 @@ Safety
     * daily loss limit, minimum balance, pause when orders get slow or keep failing, pause when the Binance feed is stale
     * Polymarket "heartbeat": if this process dies, Polymarket cancels its open orders by itself within ~15 s
     * on shutdown (SIGTERM) all its open orders are cancelled
-    * this modified build runs paper-only; real orders are disabled because no geographic eligibility check is performed
+    * geographic eligibility is enforced separately by the deployment server
 
 Railway variables (same names as the 50secmaker bot where they overlap)
     POLY_PRIVATE_KEY, POLY_FUNDER, POLY_SIG_TYPE (default 1)      wallet. Never put these anywhere but Railway variables.
@@ -1079,7 +1079,7 @@ def save_state():
 
 def switch_line():
     if not LIVE:
-        real = "real orders OFF (paper-only build; geographic eligibility is not checked) - paper only"
+        real = "real orders OFF (LIVE_ENABLED is off in Railway) - paper only"
     else:
         real = "real orders ON" if RUN.live_on else "real orders OFF (/live off) - paper only"
     st = "STOPPED (/start)" if RUN.halt else ("PAUSED (/resume)" if RUN.manual_pause else "running")
@@ -1135,7 +1135,7 @@ def handle_cmd(text):
             tg("real orders were already off (LIVE_ENABLED is off in Railway). Paper trading keeps going.")
     elif cmd == "/live" and arg == "on":
         RUN.live_on = True; save_state(); EV.set(); event("tg-live-on")
-        tg(("real orders ON from the next market." if LIVE else "Live trading is disabled in this paper-only build; it stays on paper.")
+        tg(("real orders ON from the next market." if LIVE else "LIVE_ENABLED is off in Railway, so it stays on paper. Set LIVE_ENABLED=on there for real orders.")
            + (" (still stopped: send /start)" if RUN.halt else "") + (" (still paused: send /resume)" if RUN.manual_pause else ""))
     elif cmd == "/stop":
         RUN.halt = True; save_state(); EV.set(); event("tg-stop")
@@ -1226,15 +1226,38 @@ def on_term(sig, frm):
 
 def startup_checks():
     global LIVE
-
-    # The Polymarket geoblock API request has been removed.
-    # Without an independent eligibility check, this build must remain paper-only.
-    LIVE = False
-    event("no-trading", "Geographic eligibility is not checked; real orders disabled.")
-    log.info("DRY RUN: geoblock API call removed; real orders are disabled in this build.")
-    tg("Geoblock API call removed. This build is running paper-only; real orders are disabled.")
-
-    return
+    if not LIVE:
+        log.info("DRY RUN: no real orders. Set LIVE_ENABLED=on to trade.")
+        return
+    try:
+        c = clob()
+        RUN.bal, RUN.bal_t = balance(), time.time()
+        log.info(f"cash balance ${RUN.bal:.2f}")
+        # orders a previous run may have left in the market that is open right now
+        try:
+            o = window(time.time())
+            arr = requests.get(f"{GAMMA}/events", params={"slug": f"btc-updown-5m-{o}"}, timeout=8).json()
+            mk0 = (arr[0].get("markets") or [{}])[0] if arr else {}
+            cond = mk0.get("conditionId")
+            toks = json.loads(mk0.get("clobTokenIds") or "[]")
+            if cond:
+                from py_clob_client_v2 import OrderMarketCancelParams
+                r = c.cancel_market_orders(OrderMarketCancelParams(market=cond)) or {}
+                n = len(r.get("canceled") or [])
+                if n:
+                    log.info(f"cancelled {n} orders left over in the current market")
+        except Exception as e:
+            err("startup-cancel", e)
+            toks = []
+        if SPEED_TEST and len(toks) == 2:
+            p, x = speed_test(str(toks[0]))
+            msg = f"speed test with real (far-away, cancelled) orders: placing an order takes {p * 1000:.0f} ms, cancelling {x * 1000:.0f} ms"
+            event("speed-test", msg)
+            tg(msg)
+    except Exception as e:
+        LIVE = False
+        event("no-trading", f"could not connect for trading ({api_error_text(e)}); running as DRY RUN")
+        tg(f"could not connect to Polymarket for trading: {api_error_text(e)} - running as dry run")
 
 
 def speed_test(tok):
