@@ -37,6 +37,7 @@ Railway variables (same names as the 50secmaker bot where they overlap)
     TG_SUMMARY_MIN       120    minutes between Telegram summaries (0 = off)
     DB_PATH              /data/mm_live.db  (put it on a volume)
     FILL_PAUSE           0      seconds; after a fill, no NEW entry on that side for this long (0 = off; pairing off is never blocked)
+    VARIANTS             on     paper versions base, edge4, edge5, edge6 run side by side (PAPER_VARIANTS picks which)
     PAPER_TOO            off    while real orders are on, also run a paper bot in the same markets; Telegram /paper on|off changes it
     CONNECTIONS          8      connections kept open to Polymarket, one per request in flight (0 = the library's single shared one)
     PROBE                on     automatic speed checks while no real orders go out; PROBE_MIN (3) minutes apart
@@ -53,7 +54,7 @@ from zoneinfo import ZoneInfo
 import requests
 import websocket
 
-VERSION = "3.6"
+VERSION = "3.7"
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s", stream=sys.stdout)
 log = logging.getLogger("mm")
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -80,7 +81,16 @@ TG_TOKEN = os.environ.get("TELEGRAM_TOKEN", "").strip()
 TG_CHAT = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
 TG_SUMMARY_MIN = envf("TG_SUMMARY_MIN", 120)
 DB_PATH = os.environ.get("DB_PATH", "/data/mm_live.db")
-QUIET_SKIP_BP = envf("QUIET_SKIP_BP", 10)    # sit out a market if BTC moved less than this (bp, high-low) in the 5 min before it opens; 0 = off
+QUIET_SKIP_BP = envf("QUIET_SKIP_BP", 10)
+# Paper versions that run side by side with the main bot in the same markets, each with its own pretend orders and positions.
+# Their rules are fixed here, so each one stays exactly the version that was tested; "main" follows the Telegram switches.
+VARIANT_DEFS = {
+    "base":  dict(min_edge=0, behind=0, fill_pause=0, reprice=1, quiet=0),
+    "edge4": dict(min_edge=4, behind=0, fill_pause=0, reprice=1, quiet=0),
+    "edge5": dict(min_edge=5, behind=0, fill_pause=0, reprice=1, quiet=0),
+    "edge6": dict(min_edge=6, behind=0, fill_pause=0, reprice=1, quiet=0),
+}
+PAPER_VARIANTS = [v.strip() for v in os.environ.get("PAPER_VARIANTS", "base,edge4,edge5,edge6").split(",") if v.strip() in VARIANT_DEFS]    # sit out a market if BTC moved less than this (bp, high-low) in the 5 min before it opens; 0 = off
 CANCEL_MODE = os.environ.get("CANCEL_MODE", "batch").strip().lower()   # batch | single (Telegram /cancelmode)
 PAPER_TOO = on_("PAPER_TOO", "off")      # while real orders are on, also run a separate paper bot in the same markets (Telegram /paper on|off)
 REPRICE = int(envf("REPRICE", 1))       # move a resting order only when the price it wants is this many cents away (1 = every cent, as before)
@@ -170,26 +180,29 @@ def db_worker():
     con.executescript("""
     create table if not exists orders(id text primary key, o int, side int, px int, size real, matched real default 0, status text, live int,
         t_dec real, t_sent real, t_resp real, t_ws real, t_cx_dec real, t_cx_resp real, fair real, mid real, bb int, ba int, sec_left real, net_before real, note text);
-    create table if not exists fills(ts real, id text, o int, side int, px int, qty real, src text, live int);
+    create table if not exists fills(ts real, id text, o int, side int, px int, qty real, src text, live int, variant text);
     create table if not exists markets(o int, cond text, live int, up_sh real, up_cost real, dn_sh real, dn_cost real, result text, pnl real, day text, settled real,
-        kt real, official_start real, official_end real, rules text, primary key (o, live));
+        kt real, official_start real, official_end real, rules text, variant text default 'main', primary key (o, live, variant));
     create table if not exists events(ts real, kind text, note text);
     """)
-    for sql in ("alter table orders add column t_jump real", "alter table markets add column rules text", "alter table fills add column live int"):
+    for sql in ("alter table orders add column t_jump real", "alter table markets add column rules text", "alter table fills add column live int",
+                "alter table fills add column variant text", "alter table orders add column variant text"):
         try:
             con.execute(sql)
         except Exception:
             pass
-    if [r[1] for r in con.execute("pragma table_info(markets)") if r[5]] == ["o"]:      # older database: one row per market -> one per market and mode
-        cols = "o,cond,live,up_sh,up_cost,dn_sh,dn_cost,result,pnl,day,settled,kt,official_start,official_end,rules"
+    if sorted(r[1] for r in con.execute("pragma table_info(markets)") if r[5]) != ["live", "o", "variant"]:   # older database -> one row per market, mode and version
+        have = [r[1] for r in con.execute("pragma table_info(markets)")]
+        cols = [c for c in "o,cond,live,up_sh,up_cost,dn_sh,dn_cost,result,pnl,day,settled,kt,official_start,official_end,rules".split(",") if c in have]
+        cl = ",".join(cols)
         con.executescript(f"""
         alter table markets rename to markets_old;
         create table markets(o int, cond text, live int, up_sh real, up_cost real, dn_sh real, dn_cost real, result text, pnl real, day text, settled real,
-            kt real, official_start real, official_end real, rules text, primary key (o, live));
-        insert or ignore into markets({cols}) select {cols} from markets_old;
+            kt real, official_start real, official_end real, rules text, variant text default 'main', primary key (o, live, variant));
+        insert or ignore into markets({cl}, variant) select {cl}, 'main' from markets_old;
         drop table markets_old;
         """)
-        log.info("database: markets now kept per market and mode (live / paper)")
+        log.info("database: markets now kept per market, mode (live / paper) and version")
     con.commit()
     last = time.time()
     while True:
@@ -544,7 +557,7 @@ class Book:
 
 
 class Mkt:
-    def __init__(self, o, cond, up, dn, live=None):
+    def __init__(self, o, cond, up, dn, live=None, variant="main"):
         self.o, self.end, self.cond = o, o + LEN, cond
         self.tok = (up, dn)
         self.book = (Book(), Book())
@@ -564,11 +577,27 @@ class Mkt:
         self.live = (LIVE and RUN.live_on) if live is None else live   # set when the market is opened: /live on|off takes effect from the next market
         self.fills = 0
         self.min_size = MIN_ORDER              # Polymarket's minimum order size for this market (from the market's own listing)
-        self.rules = f"behind={RUN.behind_bid} fillpause={RUN.fill_pause:g} size={RUN.size:g} reprice={RUN.reprice} slowmargin={int(RUN.slow_margin)} slowguard={int(RUN.slow_guard)} minedge={RUN.min_edge:g}"   # the test rules this market started with
+        self.variant = variant
+        self.cfg = VARIANT_DEFS.get(variant)   # None = "main": follows the Telegram switches
+        self.rules = (f"behind={mcfg(self, 'behind')} fillpause={mcfg(self, 'fill_pause'):g} size={RUN.size:g} reprice={mcfg(self, 'reprice')} "
+                      f"slowmargin={int(RUN.slow_margin)} slowguard={int(RUN.slow_guard)} minedge={mcfg(self, 'min_edge'):g} quiet={mcfg(self, 'quiet'):g}")
         self.last_fill = [0.0, 0.0]         # when each side was last filled
 
 
-MK = {}                 # (o, 1 live / 0 paper) -> Mkt (current and next)
+def mcfg(m, k):
+    """this market's rule value: a side-by-side paper version has its own fixed rules; the main bot follows the Telegram switches"""
+    if m.cfg is not None and k in m.cfg:
+        return m.cfg[k]
+    return {"min_edge": RUN.min_edge, "behind": RUN.behind_bid, "fill_pause": RUN.fill_pause, "reprice": RUN.reprice, "quiet": QUIET_SKIP_BP}[k]
+
+
+def cur_mkt(t=None):
+    """the market open now: the live bot's if there is one, else the main paper bot's, else any"""
+    o = window(t or time.time())
+    return MK.get((o, 1, "main")) or MK.get((o, 0, "main")) or next((m for k, m in list(MK.items()) if k[0] == o), None)
+
+
+MK = {}                 # (o, 1 live / 0 paper, variant) -> Mkt (current and next)
 PENDING = []            # closed markets waiting for their result
 ORD = {}                # order id -> (Mkt, order)   (live mode: to route websocket events)
 PLACED = {}             # order id -> when the user websocket said it was placed, for orders whose own answer has not arrived yet
@@ -613,6 +642,8 @@ class RUN:
     paper_real_speed = on_("PAPER_REAL_SPEED", "on")   # the paper bot pretends orders take as long as real ones are taking now
     live_hours = os.environ.get("LIVE_HOURS", "").strip()   # e.g. "0-9": real orders only in these Toronto hours ("" = any hour)
     min_edge = envf("MIN_EDGE", 0)  # new entries only where fair - bid price is at least this many cents (0 = off: the usual 3c)
+    variants_on = on_("VARIANTS", "on")   # run the side-by-side paper versions (Telegram /variants on|off)
+    var_day = {}                     # variant -> [result today, markets today]
     real_lat = deque(maxlen=400)    # (t, seconds) REAL orders only: what the slow-time rules and paper's speed go by
     probes = deque(maxlen=200)        # (t, placing s, cancelling s) from the automatic speed checks
     probe_on = on_("PROBE", "on")   # automatic speed checks while no real orders are going out
@@ -669,7 +700,7 @@ def apply_matched(m, od, new, src, exact=False):
             if tnow - m.last_fill[s] < 2.0:
                 RUN.fills_run += 1            # filled again on the same side within 2 s: the price is running through us
             m.last_fill[s] = tnow
-        db("insert into fills(ts,id,o,side,px,qty,src,live) values(?,?,?,?,?,?,?,?)", (time.time(), od["id"], m.o, s, od["px"], d, src, int(m.live)))
+        db("insert into fills(ts,id,o,side,px,qty,src,live,variant) values(?,?,?,?,?,?,?,?,?)", (time.time(), od["id"], m.o, s, od["px"], d, src, int(m.live), m.variant))
         db("update orders set matched=? where id=?", (new, od["id"]))
         log.info(f"FILL {'Up' if s == 0 else 'Down'} {d:+.2f} @ {od['px']}c ({src}) | market {hm(m.o)} now Up {m.sh[0]:.2f} / Down {m.sh[1]:.2f}")
     EV.set()
@@ -740,8 +771,8 @@ def do_post(m, s, px, size, t_dec, ctx):
                 RUN.post_lat.append((t_resp, t_resp - t_dec, t_sent - t_dec))
             if m.live:
                 RUN.real_lat.append((t_resp, t_resp - t_dec))
-            db("insert or replace into orders(id,o,side,px,size,matched,status,live,t_dec,t_sent,t_resp,fair,mid,bb,ba,sec_left,net_before,note) values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-               (oid, m.o, s, px, size, 0.0, "live", int(m.live), t_dec, t_sent, t_resp, ctx[0], ctx[1], ctx[2], ctx[3], ctx[4], ctx[5], note))
+            db("insert or replace into orders(id,o,side,px,size,matched,status,live,t_dec,t_sent,t_resp,fair,mid,bb,ba,sec_left,net_before,note,variant) values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+               (oid, m.o, s, px, size, 0.0, "live", int(m.live), t_dec, t_sent, t_resp, ctx[0], ctx[1], ctx[2], ctx[3], ctx[4], ctx[5], note, m.variant))
         else:
             side.next_try = time.time() + (2.0 if "minimum" in low else 0.15 if rejected else 0.5)
             if rejected:
@@ -767,7 +798,7 @@ def do_post(m, s, px, size, t_dec, ctx):
 
 def counts(m):
     """speed and order counters come from the live bot when real orders are on, so the paper bot's pretend times never mix in"""
-    return m.live or not (LIVE and RUN.live_on)
+    return m.live or (m.variant == "main" and not (LIVE and RUN.live_on))
 
 
 def fast_pull(now):
@@ -974,8 +1005,9 @@ def quote(m, now):
             pts = [p for t, p in PX.sec if m.o - 300 <= t < m.o]
             if len(pts) >= 240:
                 m.rg5 = (max(pts) / min(pts) - 1) * 1e4
-                m.quiet = QUIET_SKIP_BP > 0 and m.rg5 < QUIET_SKIP_BP
-                if m.quiet:
+                qb = mcfg(m, "quiet")
+                m.quiet = qb > 0 and m.rg5 < qb
+                if m.quiet and m.variant == "main":
                     log.info(f"QUIET {hm(m.o)[:5]} market: BTC moved only {m.rg5:.1f}bp in the 5 min before (rule: under {QUIET_SKIP_BP:g}bp) -> sitting this one out")
                     event("quiet_skip", f"{hm(m.o)[:5]} {m.rg5:.1f}bp")
             elif now >= m.o + 5:
@@ -998,18 +1030,18 @@ def quote(m, now):
             cap = RUN.cap if CAP_SET else max(RUN.cap, 3 * min_of(m))
             inv_ok = (net < cap) if s == 0 else (-net < cap)
             deficit = (net < 0) if s == 0 else (net > 0)
-            entry_ok = in_time and zone and inv_ok and not guard and elapsed <= STOP_AT and not m.quiet and not (RUN.fill_pause > 0 and now - m.last_fill[s] < RUN.fill_pause) and (RUN.entries_ok or not counts(m)) and not RUN.halt and not RUN.manual_pause and not (m.live and not RUN.live_on) and not STOP.is_set()
+            entry_ok = in_time and zone and inv_ok and not guard and elapsed <= STOP_AT and not m.quiet and not (mcfg(m, 'fill_pause') > 0 and now - m.last_fill[s] < mcfg(m, 'fill_pause')) and (RUN.entries_ok or not counts(m)) and not RUN.halt and not RUN.manual_pause and not (m.live and not RUN.live_on) and not STOP.is_set()
             pair_ok = (not entry_ok) and deficit and in_time and zone and not guard and not RUN.halt and not (m.live and not RUN.live_on) and not STOP.is_set()
             if (entry_ok or pair_ok) and fu is not None:
                 f = (fu if s == 0 else 1.0 - fu) * 100.0
                 target = min(int(math.floor(f - MARGIN_C - slow_extra() + 1e-9)), b.ba - 1)
-                if RUN.behind_bid > 0:
+                if mcfg(m, "behind") > 0:
                     top = best_other_bid(b, side.live, m.live)
                     if top > 0:
-                        target = min(target, top - RUN.behind_bid)
+                        target = min(target, top - mcfg(m, "behind"))
                 if target < 2 or target > 97:
                     target = -1
-                if entry_ok and RUN.min_edge > MARGIN_C and target > 0 and f - target < RUN.min_edge - 1e-9:
+                if entry_ok and mcfg(m, 'min_edge') > MARGIN_C and target > 0 and f - target < mcfg(m, 'min_edge') - 1e-9:
                     target = -1          # /minedge: a new entry only where the market already sits well under our fair price
                 if pair_ok:
                     size = math.floor(min(max(RUN.size, min_of(m)), abs(net)) * 100) / 100.0
@@ -1023,9 +1055,9 @@ def quote(m, now):
                 side.live = lv = None
             if lv is not None and lv["px"] == target:
                 continue
-            if (lv is not None and target > 0 and RUN.reprice > 1 and abs(lv["px"] - target) < RUN.reprice
+            if (lv is not None and target > 0 and mcfg(m, "reprice") > 1 and abs(lv["px"] - target) < mcfg(m, "reprice")
                     and abs(lv["size"] - size) < 1e-9
-                    and not (RUN.behind_bid and lv["px"] >= best_other_bid(b, lv, m.live))):
+                    and not (mcfg(m, "behind") and lv["px"] >= best_other_bid(b, lv, m.live))):
                 if not lv.get("kept"):      # close enough: leave it resting rather than cancel and send a new one
                     lv["kept"] = True
                     RUN.kept += 1
@@ -1151,15 +1183,23 @@ def sim_fill(m, msg):
 
 
 def market_ws(m):
+    """market data for market m.o, handed to every version of the bot trading that market (live, main paper, the paper versions)"""
+    o = m.o
     sub = json.dumps({"assets_ids": list(m.tok), "type": "market"})
-    while not m.closed and not STOP.is_set():
+    mine = lambda: [x for k, x in list(MK.items()) if k[0] == o and not x.closed]
+    while mine() and not STOP.is_set():
+        ws = None
         try:
             ws = websocket.create_connection(PM_WS, timeout=10)
             ws.settimeout(4)
-            m.ws = ws
+            for x in mine():
+                x.ws = ws
             ws.send(sub)
             last_ping = time.time()
-            while not m.closed and not STOP.is_set():
+            while not STOP.is_set():
+                ms = mine()
+                if not ms:
+                    break
                 if time.time() - last_ping > 8:
                     ws.send("PING")
                     last_ping = time.time()
@@ -1172,12 +1212,14 @@ def market_ws(m):
                 data = json.loads(raw)
                 for msg in (data if isinstance(data, list) else [data]):
                     if isinstance(msg, dict):
-                        on_market_msg(m, msg)
+                        for x in ms:
+                            on_market_msg(x, msg)
         except Exception as e:
-            if not m.closed:
+            if mine():
                 err("market_ws", e)
         try:
-            ws.close()
+            if ws:
+                ws.close()
         except Exception:
             pass
         time.sleep(0.2)
@@ -1287,9 +1329,11 @@ def discover_worker():
             now = time.time()
             cur = window(now)
             real = LIVE and RUN.live_on and in_live_hours()
-            want = ([1] if real else []) + ([0] if (not real or RUN.paper_too) else [])
+            want = ([(1, "main")] if real else []) + ([(0, "main")] if (not real or RUN.paper_too) else [])
+            if RUN.variants_on:
+                want += [(0, v) for v in PAPER_VARIANTS]
             for o in ([cur, cur + LEN] if now - cur > LEN - 45 else [cur]):
-                need = [md for md in want if (o, md) not in MK]
+                need = [k for k in want if (o,) + k not in MK]
                 if not need or now - tried.get(o, 0) < 4:
                     continue
                 tried[o] = now
@@ -1299,8 +1343,8 @@ def discover_worker():
                 toks = json.loads(mk0.get("clobTokenIds") or "[]")
                 if len(toks) != 2:
                     continue
-                for md in need:
-                    m = Mkt(o, mk0.get("conditionId"), str(toks[0]), str(toks[1]), live=bool(md))
+                for md, var in need:
+                    m = Mkt(o, mk0.get("conditionId"), str(toks[0]), str(toks[1]), live=bool(md), variant=var)
                     try:
                         ms = float(mk0.get("orderMinSize") or 0)
                         if 0 < ms <= 100:
@@ -1315,10 +1359,12 @@ def discover_worker():
                                 clob().create_order(oargs(t, price=0.5, size=MIN_ORDER, side="BUY"), PartialCreateOrderOptions(tick_size="0.01", neg_risk=False))
                         except Exception as e:
                             err("warm", e)
-                    MK[(o, md)] = m
-                    threading.Thread(target=market_ws, args=(m,), daemon=True).start()
-                    db("insert or ignore into markets(o,cond,live) values(?,?,?)", (o, m.cond, md))
-                    db("update markets set rules=? where o=? and live=?", (m.rules, o, md))
+                    first = not any(k[0] == o for k in list(MK))
+                    MK[(o, md, var)] = m
+                    if first:                         # one data connection per market, shared by every version
+                        threading.Thread(target=market_ws, args=(m,), daemon=True).start()
+                    db("insert or ignore into markets(o,cond,live,variant) values(?,?,?,?)", (o, m.cond, md, var))
+                    db("update markets set rules=? where o=? and live=? and variant=?", (m.rules, o, md, var))
             if len(tried) > 500:
                 tried.clear()
         except Exception as e:
@@ -1332,11 +1378,11 @@ def close_market(m):
             return
         m.closed = True
         left = [od for od in m.orders.values() if od["state"] in ("live", "dying")]
-    MK.pop((m.o, int(m.live)), None)
+    MK.pop((m.o, int(m.live), m.variant), None)
     if left and m.live:                                   # should be none (quotes stop 60 s before the end), but make sure
         (CX_POOL if m.live else PAPER_POOL).submit(do_cancel, m, left, time.time())
     try:
-        if m.ws:
+        if m.ws and not any(k[0] == m.o for k in list(MK)):     # the last version of this market closes the shared connection
             m.ws.close()
     except Exception:
         pass
@@ -1375,13 +1421,21 @@ def settle_worker():
             up = op[0] > op[1]
             pnl = (m.sh[0] if up else m.sh[1]) - m.cost[0] - m.cost[1]
             d = day_of(m.end)
-            db("insert or replace into markets(o,cond,live,up_sh,up_cost,dn_sh,dn_cost,result,pnl,day,settled,kt,official_start,official_end,rules) "
-               "values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (m.o, m.cond, int(m.live), m.sh[0], m.cost[0], m.sh[1], m.cost[1], "UP" if up else "DN", pnl, d, now,
-                                                         m.kt, meta.get("priceToBeat"), meta.get("finalPrice"), m.rules))
+            db("insert or replace into markets(o,cond,live,up_sh,up_cost,dn_sh,dn_cost,result,pnl,day,settled,kt,official_start,official_end,rules,variant) "
+               "values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (m.o, m.cond, int(m.live), m.sh[0], m.cost[0], m.sh[1], m.cost[1], "UP" if up else "DN", pnl, d, now,
+                                                         m.kt, meta.get("priceToBeat"), meta.get("finalPrice"), m.rules, m.variant))
             with ST_LOCK:
                 for i in m.orders:
                     ORD.pop(i, None)
-            if m.sh[0] + m.sh[1] > 0:
+            if m.sh[0] + m.sh[1] > 0 and m.variant != "main":
+                roll_day(now)
+                if d == RUN.day:
+                    vd = RUN.var_day.setdefault(m.variant, [0.0, 0])
+                    vd[0] += pnl
+                    vd[1] += 1
+                log.info(f"SETTLED {hm(m.o)} {'UP' if up else 'DOWN'} [paper {m.variant}] | Up {m.sh[0]:.2f} sh ${m.cost[0]:.2f}, Down {m.sh[1]:.2f} sh ${m.cost[1]:.2f} | "
+                         f"pairs {min(m.sh):.2f} | result {pnl:+.2f} | {m.variant} today {RUN.var_day.get(m.variant, [0, 0])[0]:+.2f} over {RUN.var_day.get(m.variant, [0, 0])[1]}")
+            elif m.sh[0] + m.sh[1] > 0:
                 roll_day(now)
                 if d == RUN.day and m.live == LIVE:
                     RUN.day_pnl += pnl
@@ -1399,6 +1453,7 @@ def roll_day(now):
         summary("end of day")
         RUN.day, RUN.day_pnl, RUN.day_mk, RUN.day_fills = d, 0.0, 0, 0
         RUN.paper_pnl, RUN.paper_mk = 0.0, 0
+        RUN.var_day = {}
         db("delete from orders where matched=0 and t_dec<?", (now - 14 * 86400,))     # keep the database small: unfilled orders older than 2 weeks
 
 
@@ -1552,7 +1607,7 @@ def lat_line():
 
 def summary(title="status"):
     mode = ("LIVE" if RUN.live_on else "LIVE ENABLED, real orders off - speeds below are the paper bot's pretend times") if LIVE else "DRY RUN"
-    cur = MK.get((window(time.time()), 1)) or MK.get((window(time.time()), 0))
+    cur = cur_mkt()
     pos = f" | open market: Up {cur.sh[0]:.2f} / Down {cur.sh[1]:.2f}" if cur else ""
     s = (f"{title} [{mode}] today {RUN.day_pnl:+.2f} over {RUN.day_mk} markets, {RUN.day_fills} fills{pos} | "
          f"balance {('$%.2f' % RUN.bal) if RUN.bal is not None else 'n/a'} | entries {'on' if RUN.entries_ok else 'OFF (' + RUN.why + ')'} | "
@@ -1584,7 +1639,7 @@ HELP = ("commands:\n/status - where things stand\n/live off - no real orders; ke
         "/live - show the switches\n/pause - no new entries (what is held is still paired off)\n/resume - continue after /pause\n"
         "/stop - stop everything, paper included\n/start - continue after /stop\n/balance - cash and positions in the wallet\n/diag - check location, connection, keys, balance and signing (sends no order)\n/db - send the database file (every order and fill, with timings)\n/livedata [today] - live results + live markets and fills as CSV files\n/paperdata [today] - the same for paper\n"
         "/live on|off - real orders on or off (off = paper only)\n/paper on|off - while real orders are on, also run a paper bot in the same markets\n"
-        "/behind on|off|2 - never be the best bid (bid 1c, or 2c, under everyone else)\n/fillpause 2|off - after a fill, no new entry on that side for 2 s\n/reprice 2|off - move a resting order only when the price it wants is 2c away (fewer orders in flight)\n/size 10 - shares per order (never below the market's own minimum)\n/speedtest - how fast Polymarket is right now (3 real 1c orders, cancelled at once)\n/maxlag 0.5 - pause entries when orders take longer than this\n/reconnect - open a fresh connection to Polymarket\n/cancelmode batch|single - which way the bot cancels\n/slowmargin on|off - bid further under fair when real orders are slow\n/slowguard on|off - pull orders on a 1bp jump when real orders are slow\n/paperspeed real|fixed - paper orders take as long as real ones (real) or always the same (fixed)\n/livehours 0-9|off - real orders only in these Toronto hours\n/speedhours - real order speed by hour\n/minedge 5|off - new entries only where the bid is 5c+ under fair (pairing unchanged)\n/probe on|off - automatic speed checks (one 1c order, cancelled at once) while not trading live\n/mintest 2 - try one real 2-share maker order at 1c, cancelled at once: does Polymarket take it?\n/rules - show the size and test rules\n/help")
+        "/behind on|off|2 - never be the best bid (bid 1c, or 2c, under everyone else)\n/fillpause 2|off - after a fill, no new entry on that side for 2 s\n/reprice 2|off - move a resting order only when the price it wants is 2c away (fewer orders in flight)\n/size 10 - shares per order (never below the market's own minimum)\n/speedtest - how fast Polymarket is right now (3 real 1c orders, cancelled at once)\n/maxlag 0.5 - pause entries when orders take longer than this\n/reconnect - open a fresh connection to Polymarket\n/cancelmode batch|single - which way the bot cancels\n/slowmargin on|off - bid further under fair when real orders are slow\n/slowguard on|off - pull orders on a 1bp jump when real orders are slow\n/paperspeed real|fixed - paper orders take as long as real ones (real) or always the same (fixed)\n/livehours 0-9|off - real orders only in these Toronto hours\n/speedhours - real order speed by hour\n/minedge 5|off - new entries only where the bid is 5c+ under fair (pairing unchanged)\n/variants on|off - run the paper versions base, edge4, edge5, edge6 side by side\n/variantdata [today|all|3d] - compare every version, with a CSV\n/probe on|off - automatic speed checks (one 1c order, cancelled at once) while not trading live\n/mintest 2 - try one real 2-share maker order at 1c, cancelled at once: does Polymarket take it?\n/rules - show the size and test rules\n/help")
 
 
 def load_state():
@@ -1605,6 +1660,8 @@ def load_state():
         for k in ("slow_margin", "slow_guard", "paper_real_speed"):
             if k in j:
                 setattr(RUN, k, bool(j[k]))
+        if "variants_on" in j:
+            RUN.variants_on = bool(j["variants_on"])
         if "min_edge" in j:
             RUN.min_edge = float(j["min_edge"])
         if "probe_on" in j:
@@ -1624,7 +1681,7 @@ def load_state():
 def save_state():
     try:
         with open(STATE_PATH, "w") as f:
-            json.dump({"paused": RUN.manual_pause, "stop": RUN.halt, "live_on": RUN.live_on, "behind_bid": RUN.behind_bid, "fill_pause": RUN.fill_pause, "reprice": RUN.reprice, "paper_too": RUN.paper_too, "min_tested": RUN.min_tested, "lat_stop": RUN.lat_stop, "cancel_mode": RUN.cancel_mode, "slow_margin": RUN.slow_margin, "slow_guard": RUN.slow_guard, "paper_real_speed": RUN.paper_real_speed, "live_hours": RUN.live_hours, "probe_on": RUN.probe_on, "min_edge": RUN.min_edge, "size": RUN.size, "cap": RUN.cap, "t": time.time()}, f)
+            json.dump({"paused": RUN.manual_pause, "stop": RUN.halt, "live_on": RUN.live_on, "behind_bid": RUN.behind_bid, "fill_pause": RUN.fill_pause, "reprice": RUN.reprice, "paper_too": RUN.paper_too, "min_tested": RUN.min_tested, "lat_stop": RUN.lat_stop, "cancel_mode": RUN.cancel_mode, "slow_margin": RUN.slow_margin, "slow_guard": RUN.slow_guard, "paper_real_speed": RUN.paper_real_speed, "live_hours": RUN.live_hours, "probe_on": RUN.probe_on, "min_edge": RUN.min_edge, "variants_on": RUN.variants_on, "size": RUN.size, "cap": RUN.cap, "t": time.time()}, f)
     except Exception as e:
         err("state", e)
 
@@ -1641,6 +1698,7 @@ def rules_line():
            f" | slow-time 1bp guard {'ON' if RUN.slow_guard else 'off'}" + \
            f" | paper speed {'= real' if RUN.paper_real_speed else 'fixed ' + str(SIM_LAT) + ' s'}" + \
            f" | real orders {'only ' + RUN.live_hours + 'h Toronto' + ('' if in_live_hours() else ' (outside now: paper only)') if RUN.live_hours else 'any hour'}"
+    slow += f" | paper versions alongside {'ON (' + ', '.join(PAPER_VARIANTS) + ')' if RUN.variants_on else 'off'}"
     return (f"{slow}\nnew entries: {'only where fair - price is ' + format(RUN.min_edge, 'g') + 'c or more' if RUN.min_edge > MARGIN_C else 'usual (3c under fair)'} | cancels: {RUN.cancel_mode} | pause when orders slower than {RUN.lat_stop:g} s | order size {RUN.size:g} shares (about ${used * 0.5:.2f} at 50c){note}, most lopsided {RUN.cap:g} | "
             f"test rules: reprice {'only when ' + str(RUN.reprice) + 'c away' if RUN.reprice > 1 else 'every 1c'} | behind best bid {'ON (' + str(RUN.behind_bid) + 'c under)' if RUN.behind_bid else 'off'} | "
             f"pause after a fill {str(RUN.fill_pause) + 's' if RUN.fill_pause else 'off'}")
@@ -1705,7 +1763,7 @@ def diag_text():
         except Exception as e:
             L.append(f"5 balance: FAILED {api_error_text(e)}")
         try:
-            cur = MK.get((window(time.time()), 1)) or MK.get((window(time.time()), 0)) or next(iter(MK.values()), None)
+            cur = cur_mkt()
             if cur:
                 from py_clob_client_v2 import OrderArgs, PartialCreateOrderOptions
                 import py_clob_client_v2.client as cm
@@ -1732,14 +1790,15 @@ def send_mode_data(live, which="all"):
         since = 0.0
         if which == "today":
             since = datetime.now(TOR).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
-        mk = con.execute("select o, result, pnl, up_sh, up_cost, dn_sh, dn_cost, rules from markets where live=? and pnl is not null and up_sh+dn_sh>0 and o>=? order by o",
+        mk = con.execute("select o, result, pnl, up_sh, up_cost, dn_sh, dn_cost, rules from markets where live=? and coalesce(variant,'main')='main' and pnl is not null and up_sh+dn_sh>0 and o>=? order by o",
                          (int(live), since)).fetchall()
         if not mk:
             tg(f"no settled {mode} markets {'today' if which == 'today' else 'yet'}")
             return
-        nf = dict(con.execute("select f.o, count(*) from fills f join markets m on f.o=m.o and m.live=coalesce(f.live, m.live) where m.live=? and f.qty>0 and f.o>=? group by f.o", (int(live), since)).fetchall())
+        nf = dict(con.execute("select f.o, count(*) from fills f join markets m on f.o=m.o and m.live=coalesce(f.live, m.live) and m.variant=coalesce(f.variant, 'main') "
+                              "where m.live=? and m.variant='main' and f.qty>0 and f.o>=? group by f.o", (int(live), since)).fetchall())
         fl = con.execute("select f.ts, f.o, f.side, f.px, f.qty, f.src, o.fair, o.bb, o.ba, o.sec_left from fills f join markets m on f.o=m.o and m.live=coalesce(f.live, m.live) "
-                         "left join orders o on o.id=f.id where m.live=? and f.o>=? order by f.ts", (int(live), since)).fetchall()
+                         "and m.variant=coalesce(f.variant, 'main') left join orders o on o.id=f.id where m.live=? and m.variant='main' and f.o>=? order by f.ts", (int(live), since)).fetchall()
         con.close()
         tor = lambda t: datetime.fromtimestamp(t, TOR).strftime("%Y-%m-%d %H:%M:%S")
         b1 = io.StringIO(); w = csv.writer(b1)
@@ -1768,6 +1827,49 @@ def send_mode_data(live, which="all"):
 
 def money(x):
     return f"{'+' if x >= 0 else '-'}${abs(x):.2f}"
+
+
+def variant_report(which="today"):
+    """every version side by side: the main paper bot, each fixed paper version, and the live bot"""
+    import csv, io
+    con = sqlite3.connect(DB_FILE[0], timeout=30)
+    since = datetime.now(TOR).replace(hour=0, minute=0, second=0, microsecond=0).timestamp() if which == "today" else (
+        time.time() - 86400 * float(which[:-1]) if which.endswith("d") and which[:-1].replace(".", "").isdigit() else 0)
+    rows = con.execute("select live, coalesce(variant,'main'), o, result, pnl, up_sh, up_cost, dn_sh, dn_cost, rules from markets "
+                       "where pnl is not null and up_sh+dn_sh>0 and o>=? order by o", (since,)).fetchall()
+    con.close()
+    first = {}
+    for lv, v, o, *_ in rows:
+        if v != "main":
+            first[v] = min(first.get(v, o), o)
+    start = min(first.values()) if first else since          # compare over the same stretch: since the versions started
+    by = {}
+    for lv, v, o, res, pnl, us, uc, ds, dc, rules in rows:
+        if o < start:
+            continue
+        k = "LIVE" if lv else ("paper main" if v == "main" else "paper " + v)
+        by.setdefault(k, []).append((pnl, us + ds, (uc / us + dc / ds) * 100 if us and ds else None))
+    if not by:
+        return "no settled markets for the versions yet", None
+    order = ["LIVE", "paper main"] + ["paper " + v for v in PAPER_VARIANTS]
+    L = [f"versions side by side ({'today' if which == 'today' else which}, since {datetime.fromtimestamp(start, TOR).strftime('%b %d %H:%M')}): "
+         f"markets | result | per share | % up | median pair cost"]
+    for k in order + [k for k in by if k not in order]:
+        if k not in by:
+            continue
+        x = by[k]
+        tot, sh = sum(a for a, b, c in x), sum(b for a, b, c in x)
+        pcs = sorted(c for a, b, c in x if c)
+        L.append(f"{k}: {len(x)} | {money(tot)} | {100 * tot / sh:+.2f}c | {100 * sum(a > 0 for a, b, c in x) / len(x):.0f}% | "
+                 f"{pcs[len(pcs) // 2]:.1f}c" if pcs else f"{k}: {len(x)} | {money(tot)} | {100 * tot / sh:+.2f}c | {100 * sum(a > 0 for a, b, c in x) / len(x):.0f}% | -")
+    L.append("base = default rules, edgeN = only enters where the bid is N cents or more under fair (no other extras); main = your Telegram settings")
+    b = io.StringIO(); w = csv.writer(b)
+    w.writerow(["version", "market start (Toronto)", "winner", "result $", "up shares", "up cost $", "down shares", "down cost $", "pair cost (c)", "rules"])
+    for lv, v, o, res, pnl, us, uc, ds, dc, rules in rows:
+        if o >= start:
+            w.writerow(["LIVE" if lv else v, datetime.fromtimestamp(o, TOR).strftime("%Y-%m-%d %H:%M"), "Up" if res == "UP" else "Down", round(pnl, 2),
+                        round(us, 2), round(uc, 2), round(ds, 2), round(dc, 2), round((uc / us + dc / ds) * 100, 1) if us and ds else "", rules])
+    return "\n".join(L), b.getvalue().encode()
 
 
 def send_db():
@@ -1902,6 +2004,18 @@ def handle_cmd(text):
                 return
         save_state(); event("tg-livehours", RUN.live_hours or "off")
         tg(rules_line() + "\n(takes effect from the next market)")
+    elif cmd == "/variants":
+        if arg in ("on", "off"):
+            RUN.variants_on = arg == "on"; save_state(); event("tg-variants", arg)
+        tg(f"paper versions side by side: {'ON' if RUN.variants_on else 'off'} ({', '.join(PAPER_VARIANTS)}) - from the next market. /variantdata to compare")
+    elif cmd == "/variantdata":
+        def go(a=arg):
+            txt, data = variant_report(a or "today")
+            tg(txt)
+            if data:
+                requests.post(f"https://api.telegram.org/bot{TG_TOKEN}/sendDocument", data={"chat_id": TG_CHAT},
+                              files={"document": (f"versions_{datetime.now(TOR).strftime('%b%d_%H%M')}.csv", data)}, timeout=120)
+        POOL.submit(go)
     elif cmd == "/minedge":
         try:
             v = 0.0 if arg in ("off", "") else float(arg)
@@ -2127,7 +2241,7 @@ def speed_report():
         t0 = time.time()
         balance()
         L.append(f"signed request (balance): {secs(time.time() - t0)}")
-        cur = MK.get((window(time.time()), 1)) or MK.get((window(time.time()), 0))
+        cur = cur_mkt()
         if cur:
             res = cancel_compare(cur.tok[0])
             for name, (p, x) in res.items():
@@ -2157,7 +2271,7 @@ def min_test(n):
     if not (LIVE_SET and POLY_PRIVATE_KEY):
         tg("the size test needs real-order access (LIVE_ENABLED=on and keys in Railway)")
         return
-    cur = MK.get((window(time.time()), 1)) or MK.get((window(time.time()), 0))
+    cur = cur_mkt()
     if not cur:
         tg("no market open yet - try again in a minute")
         return
@@ -2226,7 +2340,7 @@ def probe_worker():
             now = time.time()
             recent = [x for x in RUN.real_lat if now - x[0] < 300]
             if RUN.probe_on and LIVE_SET and POLY_PRIVATE_KEY and len(recent) < 5:
-                cur = MK.get((window(now), 1)) or MK.get((window(now), 0))
+                cur = cur_mkt(now)
                 if cur:
                     p, x = probe_once(cur.tok[0])
                     log.info(f"[probe] Polymarket speed check: placing {secs(p)}, cancelling {secs(x)}")
@@ -2301,7 +2415,7 @@ def main():
     log.info(f"MM-LIVE v{VERSION} starting | {'LIVE' if LIVE else 'DRY RUN'} | {RUN.size:g} shares per order, cap {RUN.cap:g} | daily loss limit ${DAILY_LOSS_LIMIT:g} | min balance ${MIN_BALANCE:g}")
     load_state()
     startup_checks()
-    for row in db_query("select coalesce(sum(pnl),0), count(*) from markets where day=? and pnl is not null and live=? and (up_sh+dn_sh)>0", (RUN.day, int(LIVE))):
+    for row in db_query("select coalesce(sum(pnl),0), count(*) from markets where day=? and pnl is not null and live=? and coalesce(variant,'main')='main' and (up_sh+dn_sh)>0", (RUN.day, int(LIVE))):
         RUN.day_pnl, RUN.day_mk = float(row[0] or 0), int(row[1] or 0)       # carry today's result over a restart
     workers = [binance_worker, vol_worker, bias_worker, quote_worker, discover_worker, settle_worker, control_worker, report_worker,
                jump_cancel_worker, jump_cancel_worker, jump_cancel_worker, feedlag_worker]
