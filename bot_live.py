@@ -39,6 +39,7 @@ Railway variables (same names as the 50secmaker bot where they overlap)
     FILL_PAUSE           0      seconds; after a fill, no NEW entry on that side for this long (0 = off; pairing off is never blocked)
     PAPER_TOO            off    while real orders are on, also run a paper bot in the same markets; Telegram /paper on|off changes it
     CONNECTIONS          8      connections kept open to Polymarket, one per request in flight (0 = the library's single shared one)
+    PROBE                on     automatic speed checks while no real orders go out; PROBE_MIN (3) minutes apart
     REPRICE              1      move a resting order only when the price it wants is this many cents away; Telegram /reprice changes it
     MAX_SHARES           50     the most Telegram /size allows
     BEHIND_BID           0      1 = never be the best bid (bid 1c under everyone else's best); Telegram /behind changes it
@@ -52,7 +53,7 @@ from zoneinfo import ZoneInfo
 import requests
 import websocket
 
-VERSION = "3.3"
+VERSION = "3.4"
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s", stream=sys.stdout)
 log = logging.getLogger("mm")
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -611,6 +612,8 @@ class RUN:
     slow_guard = on_("SLOW_GUARD", "off")     # pull on a 1bp jump (not 2bp) when orders are slow
     paper_real_speed = on_("PAPER_REAL_SPEED", "on")   # the paper bot pretends orders take as long as real ones are taking now
     live_hours = os.environ.get("LIVE_HOURS", "").strip()   # e.g. "0-9": real orders only in these Toronto hours ("" = any hour)
+    probes = deque(maxlen=200)        # (t, placing s, cancelling s) from the automatic speed checks
+    probe_on = on_("PROBE", "on")   # automatic speed checks while no real orders are going out
     probe = None                     # (t, placing seconds) from the last speed test with real orders
     lat_cache = (0.0, None)
     min_tested = None                # smallest maker order Polymarket accepted in /mintest (overrides the listed minimum)
@@ -904,8 +907,11 @@ def lat_now():
     if now - t < 1.0:
         return v
     recent = [x[1] for x in RUN.post_lat if now - x[0] < 600][-10:]
+    pr = [max(x[1], x[2]) for x in RUN.probes if now - x[0] < 900]
     if len(recent) >= 5:
         v = med(recent)
+    elif pr:
+        v = med(pr)
     elif RUN.probe and now - RUN.probe[0] < 1800:
         v = RUN.probe[1]
     else:
@@ -1530,10 +1536,12 @@ def lat_line():
     lg = [x[1] for x in PX.lag if now - x[0] < 1800]
     pg = [x[1] for x in RUN.ping if now - x[0] < 1800]
     wl = [x[1] for x in RUN.ws_lead if now - x[0] < 1800]
+    pbp = [x[1] for x in RUN.probes if now - x[0] < 1800]
+    pbc = [x[2] for x in RUN.probes if now - x[0] < 1800]
     hbl = [x[1] for x in RUN.hb_lat if now - x[0] < 1800]
     jc = [x[2] for x in RUN.jump_lat if now - x[0] < 1800]
     f = lambda xs: f"{med(xs):.2f}/{pct(xs, 0.9):.2f} s" if xs else "-"
-    return f"order {f(p)} (of which our own work {f(sg)}), cancel {f(c)}, seen on websocket {f(w)} | websocket said 'placed' before the answer arrived by {f(wl)} (n={len(wl)}) | Polymarket connections ({len(CONNS.idle)} idle, most in use at once {CONNS.peak}, opened {CONNS.made}): plain request {f(pg)}, signed request {f(hbl)} | Binance price age {f(lg)} | jump -> pulled (confirmed) {f(jc)} (n={len(jc)}; resting orders: cancel sent {f(js)}; {len(jf)} were still on their way when the jump hit) [middle/slowest 10%, last 30 min, n={len(p)}]"
+    return f"order {f(p)} (of which our own work {f(sg)}), cancel {f(c)}, seen on websocket {f(w)} | speed checks (1c orders, n={len(pbp)}): placing {f(pbp)}, cancelling {f(pbc)} | websocket said 'placed' before the answer arrived by {f(wl)} (n={len(wl)}) | Polymarket connections ({len(CONNS.idle)} idle, most in use at once {CONNS.peak}, opened {CONNS.made}): plain request {f(pg)}, signed request {f(hbl)} | Binance price age {f(lg)} | jump -> pulled (confirmed) {f(jc)} (n={len(jc)}; resting orders: cancel sent {f(js)}; {len(jf)} were still on their way when the jump hit) [middle/slowest 10%, last 30 min, n={len(p)}]"
 
 
 def summary(title="status"):
@@ -1570,7 +1578,7 @@ HELP = ("commands:\n/status - where things stand\n/live off - no real orders; ke
         "/live - show the switches\n/pause - no new entries (what is held is still paired off)\n/resume - continue after /pause\n"
         "/stop - stop everything, paper included\n/start - continue after /stop\n/balance - cash and positions in the wallet\n/diag - check location, connection, keys, balance and signing (sends no order)\n/db - send the database file (every order and fill, with timings)\n/livedata [today] - live results + live markets and fills as CSV files\n/paperdata [today] - the same for paper\n"
         "/live on|off - real orders on or off (off = paper only)\n/paper on|off - while real orders are on, also run a paper bot in the same markets\n"
-        "/behind on|off|2 - never be the best bid (bid 1c, or 2c, under everyone else)\n/fillpause 2|off - after a fill, no new entry on that side for 2 s\n/reprice 2|off - move a resting order only when the price it wants is 2c away (fewer orders in flight)\n/size 10 - shares per order (never below the market's own minimum)\n/speedtest - how fast Polymarket is right now (3 real 1c orders, cancelled at once)\n/maxlag 0.5 - pause entries when orders take longer than this\n/reconnect - open a fresh connection to Polymarket\n/cancelmode batch|single - which way the bot cancels\n/slowmargin on|off - bid further under fair when real orders are slow\n/slowguard on|off - pull orders on a 1bp jump when real orders are slow\n/paperspeed real|fixed - paper orders take as long as real ones (real) or always the same (fixed)\n/livehours 0-9|off - real orders only in these Toronto hours\n/speedhours - real order speed by hour\n/mintest 2 - try one real 2-share maker order at 1c, cancelled at once: does Polymarket take it?\n/rules - show the size and test rules\n/help")
+        "/behind on|off|2 - never be the best bid (bid 1c, or 2c, under everyone else)\n/fillpause 2|off - after a fill, no new entry on that side for 2 s\n/reprice 2|off - move a resting order only when the price it wants is 2c away (fewer orders in flight)\n/size 10 - shares per order (never below the market's own minimum)\n/speedtest - how fast Polymarket is right now (3 real 1c orders, cancelled at once)\n/maxlag 0.5 - pause entries when orders take longer than this\n/reconnect - open a fresh connection to Polymarket\n/cancelmode batch|single - which way the bot cancels\n/slowmargin on|off - bid further under fair when real orders are slow\n/slowguard on|off - pull orders on a 1bp jump when real orders are slow\n/paperspeed real|fixed - paper orders take as long as real ones (real) or always the same (fixed)\n/livehours 0-9|off - real orders only in these Toronto hours\n/speedhours - real order speed by hour\n/probe on|off - automatic speed checks (one 1c order, cancelled at once) while not trading live\n/mintest 2 - try one real 2-share maker order at 1c, cancelled at once: does Polymarket take it?\n/rules - show the size and test rules\n/help")
 
 
 def load_state():
@@ -1591,6 +1599,8 @@ def load_state():
         for k in ("slow_margin", "slow_guard", "paper_real_speed"):
             if k in j:
                 setattr(RUN, k, bool(j[k]))
+        if "probe_on" in j:
+            RUN.probe_on = bool(j["probe_on"])
         if "live_hours" in j:
             RUN.live_hours = j["live_hours"] or ""
         if j.get("cancel_mode") in ("batch", "single"):
@@ -1606,7 +1616,7 @@ def load_state():
 def save_state():
     try:
         with open(STATE_PATH, "w") as f:
-            json.dump({"paused": RUN.manual_pause, "stop": RUN.halt, "live_on": RUN.live_on, "behind_bid": RUN.behind_bid, "fill_pause": RUN.fill_pause, "reprice": RUN.reprice, "paper_too": RUN.paper_too, "min_tested": RUN.min_tested, "lat_stop": RUN.lat_stop, "cancel_mode": RUN.cancel_mode, "slow_margin": RUN.slow_margin, "slow_guard": RUN.slow_guard, "paper_real_speed": RUN.paper_real_speed, "live_hours": RUN.live_hours, "size": RUN.size, "cap": RUN.cap, "t": time.time()}, f)
+            json.dump({"paused": RUN.manual_pause, "stop": RUN.halt, "live_on": RUN.live_on, "behind_bid": RUN.behind_bid, "fill_pause": RUN.fill_pause, "reprice": RUN.reprice, "paper_too": RUN.paper_too, "min_tested": RUN.min_tested, "lat_stop": RUN.lat_stop, "cancel_mode": RUN.cancel_mode, "slow_margin": RUN.slow_margin, "slow_guard": RUN.slow_guard, "paper_real_speed": RUN.paper_real_speed, "live_hours": RUN.live_hours, "probe_on": RUN.probe_on, "size": RUN.size, "cap": RUN.cap, "t": time.time()}, f)
     except Exception as e:
         err("state", e)
 
@@ -1616,7 +1626,9 @@ def rules_line():
     used = max(RUN.size, mm) if mm else RUN.size
     note = f" - the minimum {'Polymarket accepted in /mintest' if RUN.min_tested else 'this market lists'} is {mm:g}, so it orders {used:g}" if mm and RUN.size < mm else ""
     L = lat_now()
-    slow = (f"real orders now {secs(L)}" if L is not None else "real order speed not known yet") + \
+    slow = (f"order speed now {secs(L)}" if L is not None else "order speed not known yet") + \
+           f" ({'from real orders' if len([x for x in RUN.post_lat if time.time() - x[0] < 600]) >= 5 else ('from speed checks' if RUN.probes and time.time() - RUN.probes[-1][0] < 900 else 'no recent data')})" + \
+           f" | speed checks {'ON every ' + format(PROBE_MIN, 'g') + ' min while not trading live' if RUN.probe_on else 'off'}" + \
            f" | slow-time margin {'ON (+' + str(slow_extra()) + 'c now)' if RUN.slow_margin else 'off'}" + \
            f" | slow-time 1bp guard {'ON' if RUN.slow_guard else 'off'}" + \
            f" | paper speed {'= real' if RUN.paper_real_speed else 'fixed ' + str(SIM_LAT) + ' s'}" + \
@@ -1882,6 +1894,10 @@ def handle_cmd(text):
                 return
         save_state(); event("tg-livehours", RUN.live_hours or "off")
         tg(rules_line() + "\n(takes effect from the next market)")
+    elif cmd == "/probe":
+        if arg in ("on", "off"):
+            RUN.probe_on = arg == "on"; save_state(); event("tg-probe", arg)
+        tg(rules_line())
     elif cmd == "/speedhours":
         POOL.submit(lambda: tg(speed_hours_text()))
     elif cmd == "/cancelmode":
@@ -2155,6 +2171,52 @@ def min_test(n):
         tg(f"size test failed: {api_error_text(e)}")
 
 
+PROBE_MIN = envf("PROBE_MIN", 3)
+
+
+def probe_once(tok):
+    """one real 5-share order at 1c (post-only, cannot fill), cancelled at once: how long Polymarket takes right now"""
+    from py_clob_client_v2 import OrderType, PartialCreateOrderOptions
+    import py_clob_client_v2.client as cm
+    c = clob()
+    order = c.create_order(oargs(tok, price=0.01, size=MIN_ORDER, side="BUY"), PartialCreateOrderOptions(tick_size="0.01", neg_risk=False))
+    owner = c.creds.api_key or ""
+    payload = (cm.order_to_json_v2(order, owner, OrderType.GTC, True, False) if cm._is_v2_order(order) else cm.order_to_json_v1(order, owner, OrderType.GTC, True, False))
+    ser = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
+    headers = c._l2_headers("POST", cm.POST_ORDER, body=payload, serialized_body=ser)
+    t0 = time.time()
+    r = c._post(f"{c.host}{cm.POST_ORDER}", headers=headers, data=ser) or {}
+    t1 = time.time()
+    if not (isinstance(r, dict) and r.get("success") and r.get("orderID")):
+        raise RuntimeError(f"check order not accepted: {str(r)[:150]}")
+    x = c.cancel_orders([r["orderID"]]) or {}
+    t2 = time.time()
+    if r["orderID"] not in (x.get("canceled") or []):
+        err("probe", RuntimeError(f"check order cancel answer: {str(x)[:150]}"))
+    RUN.probes.append((t2, t1 - t0, t2 - t1))
+    RUN.probe = (t2, t1 - t0)
+    RUN.lat_cache = (0.0, None)
+    return t1 - t0, t2 - t1
+
+
+def probe_worker():
+    """while no real orders are going out (real orders off, outside /livehours, or paused), check Polymarket's speed every
+    PROBE_MIN minutes with one 1c order that is cancelled at once, so the slow-time rules and paper's speed stay current"""
+    time.sleep(30)
+    while not STOP.is_set():
+        try:
+            now = time.time()
+            recent = [x for x in RUN.post_lat if now - x[0] < 300]
+            if RUN.probe_on and LIVE_SET and POLY_PRIVATE_KEY and len(recent) < 5:
+                cur = MK.get((window(now), 1)) or MK.get((window(now), 0))
+                if cur:
+                    p, x = probe_once(cur.tok[0])
+                    log.info(f"[probe] Polymarket speed check: placing {secs(p)}, cancelling {secs(x)}")
+        except Exception as e:
+            err("probe", e)
+        time.sleep(max(30.0, PROBE_MIN * 60))
+
+
 def cancel_compare(tok):
     """real 5-share orders at 1c (post-only, cannot fill), each cancelled at once, by each way of cancelling. 2 rounds each."""
     from py_clob_client_v2 import OrderType, PartialCreateOrderOptions, OrderPayload
@@ -2229,6 +2291,8 @@ def main():
         workers.append(binance_second_worker)
     if LIVE:
         workers += [user_ws, keepwarm_worker] + ([heartbeat_worker] if HEARTBEAT else [])
+    if LIVE_SET and POLY_PRIVATE_KEY:
+        workers.append(probe_worker)
     if TG_TOKEN and TG_CHAT:
         workers.append(telegram_worker)
     for w in workers:
