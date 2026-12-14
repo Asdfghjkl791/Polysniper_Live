@@ -53,7 +53,7 @@ from zoneinfo import ZoneInfo
 import requests
 import websocket
 
-VERSION = "3.4"
+VERSION = "3.5"
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s", stream=sys.stdout)
 log = logging.getLogger("mm")
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -564,7 +564,7 @@ class Mkt:
         self.live = (LIVE and RUN.live_on) if live is None else live   # set when the market is opened: /live on|off takes effect from the next market
         self.fills = 0
         self.min_size = MIN_ORDER              # Polymarket's minimum order size for this market (from the market's own listing)
-        self.rules = f"behind={RUN.behind_bid} fillpause={RUN.fill_pause:g} size={RUN.size:g} reprice={RUN.reprice} slowmargin={int(RUN.slow_margin)} slowguard={int(RUN.slow_guard)}"   # the test rules this market started with
+        self.rules = f"behind={RUN.behind_bid} fillpause={RUN.fill_pause:g} size={RUN.size:g} reprice={RUN.reprice} slowmargin={int(RUN.slow_margin)} slowguard={int(RUN.slow_guard)} minedge={RUN.min_edge:g}"   # the test rules this market started with
         self.last_fill = [0.0, 0.0]         # when each side was last filled
 
 
@@ -612,6 +612,7 @@ class RUN:
     slow_guard = on_("SLOW_GUARD", "off")     # pull on a 1bp jump (not 2bp) when orders are slow
     paper_real_speed = on_("PAPER_REAL_SPEED", "on")   # the paper bot pretends orders take as long as real ones are taking now
     live_hours = os.environ.get("LIVE_HOURS", "").strip()   # e.g. "0-9": real orders only in these Toronto hours ("" = any hour)
+    min_edge = envf("MIN_EDGE", 0)  # new entries only where fair - bid price is at least this many cents (0 = off: the usual 3c)
     probes = deque(maxlen=200)        # (t, placing s, cancelling s) from the automatic speed checks
     probe_on = on_("PROBE", "on")   # automatic speed checks while no real orders are going out
     probe = None                     # (t, placing seconds) from the last speed test with real orders
@@ -1005,6 +1006,8 @@ def quote(m, now):
                         target = min(target, top - RUN.behind_bid)
                 if target < 2 or target > 97:
                     target = -1
+                if entry_ok and RUN.min_edge > MARGIN_C and target > 0 and f - target < RUN.min_edge - 1e-9:
+                    target = -1          # /minedge: a new entry only where the market already sits well under our fair price
                 if pair_ok:
                     size = math.floor(min(max(RUN.size, min_of(m)), abs(net)) * 100) / 100.0
                     if size < min_of(m):
@@ -1578,7 +1581,7 @@ HELP = ("commands:\n/status - where things stand\n/live off - no real orders; ke
         "/live - show the switches\n/pause - no new entries (what is held is still paired off)\n/resume - continue after /pause\n"
         "/stop - stop everything, paper included\n/start - continue after /stop\n/balance - cash and positions in the wallet\n/diag - check location, connection, keys, balance and signing (sends no order)\n/db - send the database file (every order and fill, with timings)\n/livedata [today] - live results + live markets and fills as CSV files\n/paperdata [today] - the same for paper\n"
         "/live on|off - real orders on or off (off = paper only)\n/paper on|off - while real orders are on, also run a paper bot in the same markets\n"
-        "/behind on|off|2 - never be the best bid (bid 1c, or 2c, under everyone else)\n/fillpause 2|off - after a fill, no new entry on that side for 2 s\n/reprice 2|off - move a resting order only when the price it wants is 2c away (fewer orders in flight)\n/size 10 - shares per order (never below the market's own minimum)\n/speedtest - how fast Polymarket is right now (3 real 1c orders, cancelled at once)\n/maxlag 0.5 - pause entries when orders take longer than this\n/reconnect - open a fresh connection to Polymarket\n/cancelmode batch|single - which way the bot cancels\n/slowmargin on|off - bid further under fair when real orders are slow\n/slowguard on|off - pull orders on a 1bp jump when real orders are slow\n/paperspeed real|fixed - paper orders take as long as real ones (real) or always the same (fixed)\n/livehours 0-9|off - real orders only in these Toronto hours\n/speedhours - real order speed by hour\n/probe on|off - automatic speed checks (one 1c order, cancelled at once) while not trading live\n/mintest 2 - try one real 2-share maker order at 1c, cancelled at once: does Polymarket take it?\n/rules - show the size and test rules\n/help")
+        "/behind on|off|2 - never be the best bid (bid 1c, or 2c, under everyone else)\n/fillpause 2|off - after a fill, no new entry on that side for 2 s\n/reprice 2|off - move a resting order only when the price it wants is 2c away (fewer orders in flight)\n/size 10 - shares per order (never below the market's own minimum)\n/speedtest - how fast Polymarket is right now (3 real 1c orders, cancelled at once)\n/maxlag 0.5 - pause entries when orders take longer than this\n/reconnect - open a fresh connection to Polymarket\n/cancelmode batch|single - which way the bot cancels\n/slowmargin on|off - bid further under fair when real orders are slow\n/slowguard on|off - pull orders on a 1bp jump when real orders are slow\n/paperspeed real|fixed - paper orders take as long as real ones (real) or always the same (fixed)\n/livehours 0-9|off - real orders only in these Toronto hours\n/speedhours - real order speed by hour\n/minedge 5|off - new entries only where the bid is 5c+ under fair (pairing unchanged)\n/probe on|off - automatic speed checks (one 1c order, cancelled at once) while not trading live\n/mintest 2 - try one real 2-share maker order at 1c, cancelled at once: does Polymarket take it?\n/rules - show the size and test rules\n/help")
 
 
 def load_state():
@@ -1599,6 +1602,8 @@ def load_state():
         for k in ("slow_margin", "slow_guard", "paper_real_speed"):
             if k in j:
                 setattr(RUN, k, bool(j[k]))
+        if "min_edge" in j:
+            RUN.min_edge = float(j["min_edge"])
         if "probe_on" in j:
             RUN.probe_on = bool(j["probe_on"])
         if "live_hours" in j:
@@ -1616,7 +1621,7 @@ def load_state():
 def save_state():
     try:
         with open(STATE_PATH, "w") as f:
-            json.dump({"paused": RUN.manual_pause, "stop": RUN.halt, "live_on": RUN.live_on, "behind_bid": RUN.behind_bid, "fill_pause": RUN.fill_pause, "reprice": RUN.reprice, "paper_too": RUN.paper_too, "min_tested": RUN.min_tested, "lat_stop": RUN.lat_stop, "cancel_mode": RUN.cancel_mode, "slow_margin": RUN.slow_margin, "slow_guard": RUN.slow_guard, "paper_real_speed": RUN.paper_real_speed, "live_hours": RUN.live_hours, "probe_on": RUN.probe_on, "size": RUN.size, "cap": RUN.cap, "t": time.time()}, f)
+            json.dump({"paused": RUN.manual_pause, "stop": RUN.halt, "live_on": RUN.live_on, "behind_bid": RUN.behind_bid, "fill_pause": RUN.fill_pause, "reprice": RUN.reprice, "paper_too": RUN.paper_too, "min_tested": RUN.min_tested, "lat_stop": RUN.lat_stop, "cancel_mode": RUN.cancel_mode, "slow_margin": RUN.slow_margin, "slow_guard": RUN.slow_guard, "paper_real_speed": RUN.paper_real_speed, "live_hours": RUN.live_hours, "probe_on": RUN.probe_on, "min_edge": RUN.min_edge, "size": RUN.size, "cap": RUN.cap, "t": time.time()}, f)
     except Exception as e:
         err("state", e)
 
@@ -1633,7 +1638,7 @@ def rules_line():
            f" | slow-time 1bp guard {'ON' if RUN.slow_guard else 'off'}" + \
            f" | paper speed {'= real' if RUN.paper_real_speed else 'fixed ' + str(SIM_LAT) + ' s'}" + \
            f" | real orders {'only ' + RUN.live_hours + 'h Toronto' + ('' if in_live_hours() else ' (outside now: paper only)') if RUN.live_hours else 'any hour'}"
-    return (f"{slow}\ncancels: {RUN.cancel_mode} | pause when orders slower than {RUN.lat_stop:g} s | order size {RUN.size:g} shares (about ${used * 0.5:.2f} at 50c){note}, most lopsided {RUN.cap:g} | "
+    return (f"{slow}\nnew entries: {'only where fair - price is ' + format(RUN.min_edge, 'g') + 'c or more' if RUN.min_edge > MARGIN_C else 'usual (3c under fair)'} | cancels: {RUN.cancel_mode} | pause when orders slower than {RUN.lat_stop:g} s | order size {RUN.size:g} shares (about ${used * 0.5:.2f} at 50c){note}, most lopsided {RUN.cap:g} | "
             f"test rules: reprice {'only when ' + str(RUN.reprice) + 'c away' if RUN.reprice > 1 else 'every 1c'} | behind best bid {'ON (' + str(RUN.behind_bid) + 'c under)' if RUN.behind_bid else 'off'} | "
             f"pause after a fill {str(RUN.fill_pause) + 's' if RUN.fill_pause else 'off'}")
 
@@ -1894,6 +1899,16 @@ def handle_cmd(text):
                 return
         save_state(); event("tg-livehours", RUN.live_hours or "off")
         tg(rules_line() + "\n(takes effect from the next market)")
+    elif cmd == "/minedge":
+        try:
+            v = 0.0 if arg in ("off", "") else float(arg)
+            if not (v == 0 or MARGIN_C < v <= 20):
+                raise ValueError
+        except ValueError:
+            tg("use /minedge 5 (new entries only where the bid is 5c or more under fair; 4 to 20) or /minedge off")
+            return
+        RUN.min_edge = v; save_state(); EV.set(); event("tg-minedge", f"{v:g}")
+        tg("from the next quote: " + rules_line().split("\n")[1].split(" | ")[0])
     elif cmd == "/probe":
         if arg in ("on", "off"):
             RUN.probe_on = arg == "on"; save_state(); event("tg-probe", arg)
