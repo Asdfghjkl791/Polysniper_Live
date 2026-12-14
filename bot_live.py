@@ -53,7 +53,7 @@ from zoneinfo import ZoneInfo
 import requests
 import websocket
 
-VERSION = "3.5"
+VERSION = "3.6"
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s", stream=sys.stdout)
 log = logging.getLogger("mm")
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -613,6 +613,7 @@ class RUN:
     paper_real_speed = on_("PAPER_REAL_SPEED", "on")   # the paper bot pretends orders take as long as real ones are taking now
     live_hours = os.environ.get("LIVE_HOURS", "").strip()   # e.g. "0-9": real orders only in these Toronto hours ("" = any hour)
     min_edge = envf("MIN_EDGE", 0)  # new entries only where fair - bid price is at least this many cents (0 = off: the usual 3c)
+    real_lat = deque(maxlen=400)    # (t, seconds) REAL orders only: what the slow-time rules and paper's speed go by
     probes = deque(maxlen=200)        # (t, placing s, cancelling s) from the automatic speed checks
     probe_on = on_("PROBE", "on")   # automatic speed checks while no real orders are going out
     probe = None                     # (t, placing seconds) from the last speed test with real orders
@@ -737,6 +738,8 @@ def do_post(m, s, px, size, t_dec, ctx):
             RUN.consec_err = 0
             if counts(m):
                 RUN.post_lat.append((t_resp, t_resp - t_dec, t_sent - t_dec))
+            if m.live:
+                RUN.real_lat.append((t_resp, t_resp - t_dec))
             db("insert or replace into orders(id,o,side,px,size,matched,status,live,t_dec,t_sent,t_resp,fair,mid,bb,ba,sec_left,net_before,note) values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                (oid, m.o, s, px, size, 0.0, "live", int(m.live), t_dec, t_sent, t_resp, ctx[0], ctx[1], ctx[2], ctx[3], ctx[4], ctx[5], note))
         else:
@@ -907,7 +910,7 @@ def lat_now():
     t, v = RUN.lat_cache
     if now - t < 1.0:
         return v
-    recent = [x[1] for x in RUN.post_lat if now - x[0] < 600][-10:]
+    recent = [x[1] for x in RUN.real_lat if now - x[0] < 600][-10:]
     pr = [max(x[1], x[2]) for x in RUN.probes if now - x[0] < 900]
     if len(recent) >= 5:
         v = med(recent)
@@ -1548,7 +1551,7 @@ def lat_line():
 
 
 def summary(title="status"):
-    mode = "LIVE" if LIVE else "DRY RUN"
+    mode = ("LIVE" if RUN.live_on else "LIVE ENABLED, real orders off - speeds below are the paper bot's pretend times") if LIVE else "DRY RUN"
     cur = MK.get((window(time.time()), 1)) or MK.get((window(time.time()), 0))
     pos = f" | open market: Up {cur.sh[0]:.2f} / Down {cur.sh[1]:.2f}" if cur else ""
     s = (f"{title} [{mode}] today {RUN.day_pnl:+.2f} over {RUN.day_mk} markets, {RUN.day_fills} fills{pos} | "
@@ -1632,7 +1635,7 @@ def rules_line():
     note = f" - the minimum {'Polymarket accepted in /mintest' if RUN.min_tested else 'this market lists'} is {mm:g}, so it orders {used:g}" if mm and RUN.size < mm else ""
     L = lat_now()
     slow = (f"order speed now {secs(L)}" if L is not None else "order speed not known yet") + \
-           f" ({'from real orders' if len([x for x in RUN.post_lat if time.time() - x[0] < 600]) >= 5 else ('from speed checks' if RUN.probes and time.time() - RUN.probes[-1][0] < 900 else 'no recent data')})" + \
+           f" ({'from real orders' if len([x for x in RUN.real_lat if time.time() - x[0] < 600]) >= 5 else ('from speed checks' if RUN.probes and time.time() - RUN.probes[-1][0] < 900 else 'no recent data')})" + \
            f" | speed checks {'ON every ' + format(PROBE_MIN, 'g') + ' min while not trading live' if RUN.probe_on else 'off'}" + \
            f" | slow-time margin {'ON (+' + str(slow_extra()) + 'c now)' if RUN.slow_margin else 'off'}" + \
            f" | slow-time 1bp guard {'ON' if RUN.slow_guard else 'off'}" + \
@@ -2221,7 +2224,7 @@ def probe_worker():
     while not STOP.is_set():
         try:
             now = time.time()
-            recent = [x for x in RUN.post_lat if now - x[0] < 300]
+            recent = [x for x in RUN.real_lat if now - x[0] < 300]
             if RUN.probe_on and LIVE_SET and POLY_PRIVATE_KEY and len(recent) < 5:
                 cur = MK.get((window(now), 1)) or MK.get((window(now), 0))
                 if cur:
