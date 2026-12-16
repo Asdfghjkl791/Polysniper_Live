@@ -54,7 +54,7 @@ from zoneinfo import ZoneInfo
 import requests
 import websocket
 
-VERSION = "3.8"
+VERSION = "3.9"
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s", stream=sys.stdout)
 log = logging.getLogger("mm")
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -91,11 +91,13 @@ VARIANT_DEFS = {
     "edge6": dict(min_edge=6, behind=0, fill_pause=0, reprice=1, quiet=0),
     # the other paper bot's four strategies: pricing OLD (BTC price at that instant) or FIXED (60 s averages, as the market settles),
     # and after the first 2 minutes pair-only (keep pairing the short side) or survivor (stop bidding, hold to the result)
+    # base with the other paper bot's fill rule: also filled by trades AT our price, once everything ahead of us in line has traded
+    "baseq":   dict(min_edge=0, behind=0, fill_pause=0, reprice=1, quiet=0, fill="queue"),
     "old":     dict(min_edge=0, behind=0, fill_pause=0, reprice=1, quiet=0, price="old", after="pair"),
     "surv":    dict(min_edge=0, behind=0, fill_pause=0, reprice=1, quiet=0, price="fixed", after="survivor"),
     "survold": dict(min_edge=0, behind=0, fill_pause=0, reprice=1, quiet=0, price="old", after="survivor"),
 }
-PAPER_VARIANTS = [v.strip() for v in os.environ.get("PAPER_VARIANTS", "base,old,surv,survold,edge4,edge5,edge6").split(",") if v.strip() in VARIANT_DEFS]    # sit out a market if BTC moved less than this (bp, high-low) in the 5 min before it opens; 0 = off
+PAPER_VARIANTS = [v.strip() for v in os.environ.get("PAPER_VARIANTS", "base,baseq,surv,edge4,edge5").split(",") if v.strip() in VARIANT_DEFS]    # sit out a market if BTC moved less than this (bp, high-low) in the 5 min before it opens; 0 = off
 CANCEL_MODE = os.environ.get("CANCEL_MODE", "batch").strip().lower()   # batch | single (Telegram /cancelmode)
 PAPER_TOO = on_("PAPER_TOO", "off")      # while real orders are on, also run a separate paper bot in the same markets (Telegram /paper on|off)
 REPRICE = int(envf("REPRICE", 1))       # move a resting order only when the price it wants is this many cents away (1 = every cent, as before)
@@ -587,7 +589,7 @@ class Mkt:
         self.cfg = VARIANT_DEFS.get(variant)   # None = "main": follows the Telegram switches
         self.rules = (f"behind={mcfg(self, 'behind')} fillpause={mcfg(self, 'fill_pause'):g} size={RUN.size:g} reprice={mcfg(self, 'reprice')} "
                       f"slowmargin={int(RUN.slow_margin)} slowguard={int(RUN.slow_guard)} minedge={mcfg(self, 'min_edge'):g} quiet={mcfg(self, 'quiet'):g} "
-                      f"price={mcfg(self, 'price')} after={mcfg(self, 'after')}")
+                      f"price={mcfg(self, 'price')} after={mcfg(self, 'after')} fill={mcfg(self, 'fill')}")
         self.last_fill = [0.0, 0.0]         # when each side was last filled
 
 
@@ -596,7 +598,7 @@ def mcfg(m, k):
     if m.cfg is not None and k in m.cfg:
         return m.cfg[k]
     return {"min_edge": RUN.min_edge, "behind": RUN.behind_bid, "fill_pause": RUN.fill_pause, "reprice": RUN.reprice, "quiet": QUIET_SKIP_BP,
-            "price": "fixed", "after": "pair"}[k]
+            "price": "fixed", "after": "pair", "fill": "through"}[k]
 
 
 def cur_mkt(t=None):
@@ -770,6 +772,9 @@ def do_post(m, s, px, size, t_dec, ctx):
         side.posting = False
         if ok:
             od = {"id": oid, "side": s, "px": px, "size": size, "matched": 0.0, "state": "live", "t_dec": t_dec, "t_resp": t_resp, "t_ws": None, "t_cx": None}
+            if not m.live:                       # our place in line, measured when the order lands: what already rests at our price
+                bk = m.book[s]
+                od["ahead"] = 0.0 if px > bk.bb else float(bk.bids.get(px, 0.0))
             m.orders[oid] = od
             side.live = od
             if counts(m):
@@ -1197,8 +1202,16 @@ def sim_fill(m, msg):
     hit, x = (ti, q) if sell else (1 - ti, 100 - q)
     with m.lock:
         for od in list(m.orders.values()):
-            if od["side"] == hit and od["state"] in ("live", "dying") and od["px"] > x and od["matched"] < od["size"]:
+            if od["side"] != hit or od["state"] not in ("live", "dying") or od["matched"] >= od["size"]:
+                continue
+            if od["px"] > x:
                 apply_matched(m, od, od["matched"] + min(od["size"] - od["matched"], z), "sim")
+            elif od["px"] == x and mcfg(m, "fill") == "queue":      # a trade at our price: first it eats the line ahead of us
+                od["ahead"] = od.get("ahead", 0.0) - z
+                if od["ahead"] < 0:
+                    f = min(od["size"] - od["matched"], -od["ahead"])
+                    od["ahead"] = 0.0
+                    apply_matched(m, od, od["matched"] + f, "simq")
 
 
 def market_ws(m):
@@ -1658,7 +1671,7 @@ HELP = ("commands:\n/status - where things stand\n/live off - no real orders; ke
         "/live - show the switches\n/pause - no new entries (what is held is still paired off)\n/resume - continue after /pause\n"
         "/stop - stop everything, paper included\n/start - continue after /stop\n/balance - cash and positions in the wallet\n/diag - check location, connection, keys, balance and signing (sends no order)\n/db - send the database file (every order and fill, with timings)\n/livedata [today] - live results + live markets and fills as CSV files\n/paperdata [today] - the same for paper\n"
         "/live on|off - real orders on or off (off = paper only)\n/paper on|off - while real orders are on, also run a paper bot in the same markets\n"
-        "/behind on|off|2 - never be the best bid (bid 1c, or 2c, under everyone else)\n/fillpause 2|off - after a fill, no new entry on that side for 2 s\n/reprice 2|off - move a resting order only when the price it wants is 2c away (fewer orders in flight)\n/size 10 - shares per order (never below the market's own minimum)\n/speedtest - how fast Polymarket is right now (3 real 1c orders, cancelled at once)\n/maxlag 0.5 - pause entries when orders take longer than this\n/reconnect - open a fresh connection to Polymarket\n/cancelmode batch|single - which way the bot cancels\n/slowmargin on|off - bid further under fair when real orders are slow\n/slowguard on|off - pull orders on a 1bp jump when real orders are slow\n/paperspeed real|fixed - paper orders take as long as real ones (real) or always the same (fixed)\n/livehours 0-9|off - real orders only in these Toronto hours\n/speedhours - real order speed by hour\n/minedge 5|off - new entries only where the bid is 5c+ under fair (pairing unchanged)\n/variants on|off - run the paper versions side by side (base, old, surv, survold, edge4, edge5, edge6)\n/variantdata [today|all|3d] - compare every version, with a CSV\n/probe on|off - automatic speed checks (one 1c order, cancelled at once) while not trading live\n/mintest 2 - try one real 2-share maker order at 1c, cancelled at once: does Polymarket take it?\n/rules - show the size and test rules\n/help")
+        "/behind on|off|2 - never be the best bid (bid 1c, or 2c, under everyone else)\n/fillpause 2|off - after a fill, no new entry on that side for 2 s\n/reprice 2|off - move a resting order only when the price it wants is 2c away (fewer orders in flight)\n/size 10 - shares per order (never below the market's own minimum)\n/speedtest - how fast Polymarket is right now (3 real 1c orders, cancelled at once)\n/maxlag 0.5 - pause entries when orders take longer than this\n/reconnect - open a fresh connection to Polymarket\n/cancelmode batch|single - which way the bot cancels\n/slowmargin on|off - bid further under fair when real orders are slow\n/slowguard on|off - pull orders on a 1bp jump when real orders are slow\n/paperspeed real|fixed - paper orders take as long as real ones (real) or always the same (fixed)\n/livehours 0-9|off - real orders only in these Toronto hours\n/speedhours - real order speed by hour\n/minedge 5|off - new entries only where the bid is 5c+ under fair (pairing unchanged)\n/variants on|off - run the paper versions side by side (base, baseq, surv, edge4, edge5; PAPER_VARIANTS picks)\n/variantdata [today|all|3d] - compare every version, with a CSV\n/probe on|off - automatic speed checks (one 1c order, cancelled at once) while not trading live\n/mintest 2 - try one real 2-share maker order at 1c, cancelled at once: does Polymarket take it?\n/rules - show the size and test rules\n/help")
 
 
 def load_state():
@@ -1881,7 +1894,7 @@ def variant_report(which="today"):
         pcs = sorted(c for a, b, c in x if c)
         L.append(f"{k}: {len(x)} | {money(tot)} | {100 * tot / sh:+.2f}c | {100 * sum(a > 0 for a, b, c in x) / len(x):.0f}% | "
                  f"{pcs[len(pcs) // 2]:.1f}c" if pcs else f"{k}: {len(x)} | {money(tot)} | {100 * tot / sh:+.2f}c | {100 * sum(a > 0 for a, b, c in x) / len(x):.0f}% | -")
-    L.append("base = pair-only FIXED, old = pair-only OLD, surv = survivor FIXED, survold = survivor OLD, edgeN = base but only enters N c+ under fair; main = your Telegram settings")
+    L.append("base = pair-only FIXED, baseq = base that also fills at its own price after the line ahead (the other bot's fill rule), old = pair-only OLD, surv = survivor FIXED, survold = survivor OLD, edgeN = base but only enters N c+ under fair; main = your Telegram settings")
     b = io.StringIO(); w = csv.writer(b)
     w.writerow(["version", "market start (Toronto)", "winner", "result $", "up shares", "up cost $", "down shares", "down cost $", "pair cost (c)", "rules"])
     for lv, v, o, res, pnl, us, uc, ds, dc, rules in rows:
