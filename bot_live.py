@@ -54,7 +54,7 @@ from zoneinfo import ZoneInfo
 import requests
 import websocket
 
-VERSION = "3.9"
+VERSION = "4.0"
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s", stream=sys.stdout)
 log = logging.getLogger("mm")
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -93,11 +93,18 @@ VARIANT_DEFS = {
     # and after the first 2 minutes pair-only (keep pairing the short side) or survivor (stop bidding, hold to the result)
     # base with the other paper bot's fill rule: also filled by trades AT our price, once everything ahead of us in line has traded
     "baseq":   dict(min_edge=0, behind=0, fill_pause=0, reprice=1, quiet=0, fill="queue"),
+    # exact copies of the other paper bot's pair-only FIXED engine (its own order handling, timing and fills), to find why its numbers differ:
+    #   copy    = everything as it does: 50 shares, cap 150, a replaced bid goes live 0.5 s after the decision while the old one dies at the same moment
+    #   copy5   = the same at our size: 5 shares, cap 15, and nothing under Polymarket's 5-share minimum can be posted
+    #   copyser = copy, but with orders handled the way real ones must be: a bid can only be cancelled once it has landed, at the speed real orders have now
+    "copy":    dict(engine="copy", size=50, cap=150, minsz=1, serial=False, quiet=0),
+    "copy5":   dict(engine="copy", size=5, cap=15, minsz=5, serial=False, quiet=0),
+    "copyser": dict(engine="copy", size=50, cap=150, minsz=1, serial=True, quiet=0),
     "old":     dict(min_edge=0, behind=0, fill_pause=0, reprice=1, quiet=0, price="old", after="pair"),
     "surv":    dict(min_edge=0, behind=0, fill_pause=0, reprice=1, quiet=0, price="fixed", after="survivor"),
     "survold": dict(min_edge=0, behind=0, fill_pause=0, reprice=1, quiet=0, price="old", after="survivor"),
 }
-PAPER_VARIANTS = [v.strip() for v in os.environ.get("PAPER_VARIANTS", "base,baseq,surv,edge4,edge5").split(",") if v.strip() in VARIANT_DEFS]    # sit out a market if BTC moved less than this (bp, high-low) in the 5 min before it opens; 0 = off
+PAPER_VARIANTS = [v.strip() for v in os.environ.get("PAPER_VARIANTS", "base,copy,copy5,copyser,surv,edge5").split(",") if v.strip() in VARIANT_DEFS]    # sit out a market if BTC moved less than this (bp, high-low) in the 5 min before it opens; 0 = off
 CANCEL_MODE = os.environ.get("CANCEL_MODE", "batch").strip().lower()   # batch | single (Telegram /cancelmode)
 PAPER_TOO = on_("PAPER_TOO", "off")      # while real orders are on, also run a separate paper bot in the same markets (Telegram /paper on|off)
 REPRICE = int(envf("REPRICE", 1))       # move a resting order only when the price it wants is this many cents away (1 = every cent, as before)
@@ -574,6 +581,8 @@ class Mkt:
         self.sh = [0.0, 0.0]
         self.cost = [0.0, 0.0]
         self.kt = None                       # start line: Binance 60 s average before the open
+        self.cq = [[], []]                   # the copy engine's own bids, per side
+        self.cq_t = 0.0
         self.kt_old = None                   # OLD pricing's start line: BTC's price at the moment the market opened
         self.quiet = None                    # True = BTC was too quiet in the 5 min before the open: no new entries here
         self.rg5 = None                      # BTC high-low range of those 5 min, bp
@@ -590,6 +599,8 @@ class Mkt:
         self.rules = (f"behind={mcfg(self, 'behind')} fillpause={mcfg(self, 'fill_pause'):g} size={RUN.size:g} reprice={mcfg(self, 'reprice')} "
                       f"slowmargin={int(RUN.slow_margin)} slowguard={int(RUN.slow_guard)} minedge={mcfg(self, 'min_edge'):g} quiet={mcfg(self, 'quiet'):g} "
                       f"price={mcfg(self, 'price')} after={mcfg(self, 'after')} fill={mcfg(self, 'fill')}")
+        if self.cfg and self.cfg.get("engine") == "copy":
+            self.rules = f"engine=copy size={self.cfg['size']} cap={self.cfg['cap']} minsz={self.cfg['minsz']} serial={int(self.cfg['serial'])}"
         self.last_fill = [0.0, 0.0]         # when each side was last filled
 
 
@@ -1010,6 +1021,84 @@ def book_ok(m, now):
     return bu.bb > 0 and bu.ba < 100 and bd.bb > 0 and bd.ba < 100 and now - bu.ts < BOOK_STALE and now - bd.ts < BOOK_STALE
 
 
+COPY_LAT = 0.5
+
+
+def copy_quote(m, now):
+    """the other paper bot's pair-only FIXED engine, line for line (called with m.lock held): a decision every 250 ms; when the target
+    price changes the old bid stays fillable for the delay and the new one goes live after the delay; no 5-share rule unless minsz says so"""
+    c = m.cfg
+    if now - m.cq_t < 0.25:
+        return
+    m.cq_t = now
+    bu, bd = m.book
+    okb = book_ok(m, now)
+    mid = (bu.bb + bu.ba) / 2.0 if okb else None
+    zone = okb and ZONE_LO <= mid <= ZONE_HI
+    in_time = m.o + START_S <= now < m.end - END_S
+    elapsed = (now - m.o) / LEN
+    pull = now < PX.pull_until
+    mod = model_up(m, now)
+    fu = max(0.01, min(0.99, mod + m.bias)) if (mod is not None and m.bias_ok) else None
+    m.fair = fu
+    lat = COPY_LAT
+    if c["serial"]:
+        L = lat_now()
+        lat = min(5.0, L) if L is not None else COPY_LAT
+    net = m.sh[0] - m.sh[1]
+    for s in (0, 1):
+        b, lst = m.book[s], m.cq[s]
+        lst[:] = [o for o in lst if o["rem"] > 0 and now < o["until"]]
+        if pull and PX.jump_t:                         # a jump: every bid dies one delay after it (after it has landed, if orders are serial)
+            for o in lst:
+                o["until"] = min(o["until"], (max(PX.jump_t, o["from"]) if c["serial"] else PX.jump_t) + lat)
+        target, size = -1, float(c["size"])
+        inv_ok = (net < c["cap"]) if s == 0 else (-net < c["cap"])
+        deficit = (net < 0) if s == 0 else (net > 0)
+        entry_ok = in_time and zone and inv_ok and not pull and elapsed <= STOP_AT
+        pair_ok = (not entry_ok) and deficit and in_time and zone and not pull
+        if (entry_ok or pair_ok) and fu is not None:
+            f = (fu if s == 0 else 1.0 - fu) * 100.0
+            target = min(int(math.floor(f - MARGIN_C + 1e-9)), b.ba - 1)
+            if target < 2 or target > 97:
+                target = -1
+            if pair_ok:
+                size = min(size, abs(net))
+        act = next((o for o in lst if o["until"] == float("inf")), None)
+        if act is not None and act["px"] == target:
+            continue
+        if act is not None:
+            if c["serial"] and now < act["from"]:
+                continue                               # a real order cannot be cancelled before it has landed: wait
+            act["until"] = now + lat                   # the cancel takes effect after the delay
+        if target > 0 and size >= c["minsz"]:
+            lst.append({"px": target, "rem": size, "ahead": None, "from": now + lat, "until": float("inf"), "dec_ahead": 0.0 if target > b.bb else float(b.bids.get(target, 0.0))})
+
+
+def copy_fill(m, hit, x, z, now):
+    """the other paper bot's fill rule: a trade through our price fills us; a trade at our price fills us once the line ahead has traded"""
+    for o in m.cq[hit]:
+        if o["rem"] <= 0 or now < o["from"] or now >= o["until"]:
+            continue
+        if o["ahead"] is None:
+            o["ahead"] = o["dec_ahead"]                # the line as it stood when the bid was decided, exactly as the other bot measures it
+        f = 0.0
+        if o["px"] > x:
+            f = min(o["rem"], z)
+        elif o["px"] == x:
+            o["ahead"] -= z
+            if o["ahead"] < 0:
+                f = min(o["rem"], -o["ahead"])
+                o["ahead"] = 0.0
+        if f <= 0:
+            continue
+        o["rem"] -= f
+        m.sh[hit] += f
+        m.cost[hit] += f * o["px"] / 100.0
+        m.fills += 1
+        db("insert into fills(ts,id,o,side,px,qty,src,live,variant) values(?,?,?,?,?,?,?,?,?)", (now, f"copy-{int(o['from'] * 1000)}", m.o, hit, o["px"], f, "copy", 0, m.variant))
+
+
 def quote(m, now):
     with m.lock:
         if m.closed:
@@ -1036,6 +1125,9 @@ def quote(m, now):
                     event("quiet_skip", f"{hm(m.o)[:5]} {m.rg5:.1f}bp")
             elif now >= m.o + 5:
                 m.quiet = False                  # not enough price history (just started): trade as normal
+        if m.cfg and m.cfg.get("engine") == "copy":
+            copy_quote(m, now)
+            return
         bu, bd = m.book
         okb = book_ok(m, now)
         mid = (bu.bb + bu.ba) / 2.0 if okb else None
@@ -1201,6 +1293,9 @@ def sim_fill(m, msg):
     sell = str(msg.get("side", "")).upper() == "SELL"
     hit, x = (ti, q) if sell else (1 - ti, 100 - q)
     with m.lock:
+        if m.cfg and m.cfg.get("engine") == "copy":
+            copy_fill(m, hit, x, z, time.time())
+            return
         for od in list(m.orders.values()):
             if od["side"] != hit or od["state"] not in ("live", "dying") or od["matched"] >= od["size"]:
                 continue
@@ -1671,7 +1766,7 @@ HELP = ("commands:\n/status - where things stand\n/live off - no real orders; ke
         "/live - show the switches\n/pause - no new entries (what is held is still paired off)\n/resume - continue after /pause\n"
         "/stop - stop everything, paper included\n/start - continue after /stop\n/balance - cash and positions in the wallet\n/diag - check location, connection, keys, balance and signing (sends no order)\n/db - send the database file (every order and fill, with timings)\n/livedata [today] - live results + live markets and fills as CSV files\n/paperdata [today] - the same for paper\n"
         "/live on|off - real orders on or off (off = paper only)\n/paper on|off - while real orders are on, also run a paper bot in the same markets\n"
-        "/behind on|off|2 - never be the best bid (bid 1c, or 2c, under everyone else)\n/fillpause 2|off - after a fill, no new entry on that side for 2 s\n/reprice 2|off - move a resting order only when the price it wants is 2c away (fewer orders in flight)\n/size 10 - shares per order (never below the market's own minimum)\n/speedtest - how fast Polymarket is right now (3 real 1c orders, cancelled at once)\n/maxlag 0.5 - pause entries when orders take longer than this\n/reconnect - open a fresh connection to Polymarket\n/cancelmode batch|single - which way the bot cancels\n/slowmargin on|off - bid further under fair when real orders are slow\n/slowguard on|off - pull orders on a 1bp jump when real orders are slow\n/paperspeed real|fixed - paper orders take as long as real ones (real) or always the same (fixed)\n/livehours 0-9|off - real orders only in these Toronto hours\n/speedhours - real order speed by hour\n/minedge 5|off - new entries only where the bid is 5c+ under fair (pairing unchanged)\n/variants on|off - run the paper versions side by side (base, baseq, surv, edge4, edge5; PAPER_VARIANTS picks)\n/variantdata [today|all|3d] - compare every version, with a CSV\n/probe on|off - automatic speed checks (one 1c order, cancelled at once) while not trading live\n/mintest 2 - try one real 2-share maker order at 1c, cancelled at once: does Polymarket take it?\n/rules - show the size and test rules\n/help")
+        "/behind on|off|2 - never be the best bid (bid 1c, or 2c, under everyone else)\n/fillpause 2|off - after a fill, no new entry on that side for 2 s\n/reprice 2|off - move a resting order only when the price it wants is 2c away (fewer orders in flight)\n/size 10 - shares per order (never below the market's own minimum)\n/speedtest - how fast Polymarket is right now (3 real 1c orders, cancelled at once)\n/maxlag 0.5 - pause entries when orders take longer than this\n/reconnect - open a fresh connection to Polymarket\n/cancelmode batch|single - which way the bot cancels\n/slowmargin on|off - bid further under fair when real orders are slow\n/slowguard on|off - pull orders on a 1bp jump when real orders are slow\n/paperspeed real|fixed - paper orders take as long as real ones (real) or always the same (fixed)\n/livehours 0-9|off - real orders only in these Toronto hours\n/speedhours - real order speed by hour\n/minedge 5|off - new entries only where the bid is 5c+ under fair (pairing unchanged)\n/variants on|off - run the paper versions side by side (base, copy, copy5, copyser, surv, edge5; PAPER_VARIANTS picks)\n/variantdata [today|all|3d] - compare every version, with a CSV\n/probe on|off - automatic speed checks (one 1c order, cancelled at once) while not trading live\n/mintest 2 - try one real 2-share maker order at 1c, cancelled at once: does Polymarket take it?\n/rules - show the size and test rules\n/help")
 
 
 def load_state():
@@ -1894,7 +1989,7 @@ def variant_report(which="today"):
         pcs = sorted(c for a, b, c in x if c)
         L.append(f"{k}: {len(x)} | {money(tot)} | {100 * tot / sh:+.2f}c | {100 * sum(a > 0 for a, b, c in x) / len(x):.0f}% | "
                  f"{pcs[len(pcs) // 2]:.1f}c" if pcs else f"{k}: {len(x)} | {money(tot)} | {100 * tot / sh:+.2f}c | {100 * sum(a > 0 for a, b, c in x) / len(x):.0f}% | -")
-    L.append("base = pair-only FIXED, baseq = base that also fills at its own price after the line ahead (the other bot's fill rule), old = pair-only OLD, surv = survivor FIXED, survold = survivor OLD, edgeN = base but only enters N c+ under fair; main = your Telegram settings")
+    L.append("base = pair-only FIXED, copy = exact copy of the other bot (50 shares), copy5 = the same at 5 shares with the 5-share minimum, copyser = copy with real order timing, baseq = base with the other bot's fill rule, old = pair-only OLD, surv = survivor FIXED, survold = survivor OLD, edgeN = base but only enters N c+ under fair; main = your Telegram settings")
     b = io.StringIO(); w = csv.writer(b)
     w.writerow(["version", "market start (Toronto)", "winner", "result $", "up shares", "up cost $", "down shares", "down cost $", "pair cost (c)", "rules"])
     for lv, v, o, res, pnl, us, uc, ds, dc, rules in rows:
