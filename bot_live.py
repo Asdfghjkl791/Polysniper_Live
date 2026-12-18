@@ -54,7 +54,7 @@ from zoneinfo import ZoneInfo
 import requests
 import websocket
 
-VERSION = "4.0"
+VERSION = "4.1"
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s", stream=sys.stdout)
 log = logging.getLogger("mm")
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -130,8 +130,8 @@ DATA_API = "https://data-api.polymarket.com"
 CLOB_BASE = "https://clob.polymarket.com"
 PM_WS = "wss://ws-subscriptions-clob.polymarket.com/ws/market"
 USER_WS = "wss://ws-subscriptions-clob.polymarket.com/ws/user"
-BN_WS = "wss://data-stream.binance.vision/stream?streams=btcusdt@bookTicker"
-BN_WS2 = "wss://stream.binance.com:9443/stream?streams=btcusdt@bookTicker"
+BN_WS = "wss://data-stream.binance.vision/stream?streams=btcusdt@bookTicker/btcusdt@aggTrade"
+BN_WS2 = "wss://stream.binance.com:9443/stream?streams=btcusdt@bookTicker/btcusdt@aggTrade"
 BN_LAG_WS = "wss://data-stream.binance.vision/ws/btcusdt@miniTicker"
 TOR = ZoneInfo("America/Toronto")
 day_of = lambda t: datetime.fromtimestamp(t, TOR).strftime("%Y-%m-%d")
@@ -259,6 +259,26 @@ def event(kind, note=""):
     db("insert into events values(?,?,?)", (time.time(), kind, note[:500]))
 
 
+class DIAG:
+    """how old our data is by the time the bot has dealt with it (the exchange's own time stamp vs our clock), and how long the bot's loops stall"""
+    bn = deque(maxlen=20000)       # Binance: seconds from Binance stamping a trade to our feed thread reaching it (same connection as the prices)
+    pm = deque(maxlen=20000)       # Polymarket: seconds from its stamp on a book change / trade to our market thread reaching it
+    loop_gap = 0.0                 # longest wait between two passes of the quote loop
+    loop_dur = 0.0                 # longest single pass of the quote loop
+
+
+def diag_line():
+    def q(dq):
+        v = sorted(dq)
+        dq.clear()
+        if not v:
+            return "no data"
+        return f"usual {v[len(v) // 2]:.2f} s, slow 1-in-20 {v[int(len(v) * 0.95)]:.2f} s, worst {v[-1]:.2f} s ({len(v)} checks)"
+    g, d = DIAG.loop_gap, DIAG.loop_dur
+    DIAG.loop_gap = DIAG.loop_dur = 0.0
+    return f"REPORT data age: Binance {q(DIAG.bn)} | Polymarket {q(DIAG.pm)} | quote loop longest gap {g:.2f} s, longest pass {d:.2f} s | markets being run {len(MK)}"
+
+
 # ── Binance price ────────────────────────────────────────────────────────────
 class PX:
     mid = 0.0
@@ -328,6 +348,9 @@ def binance_worker(name="vis", url=BN_WS):
                     continue
                 d = json.loads(raw).get("data")
                 if d:
+                    if d.get("e") == "aggTrade":          # a trade, with Binance's time stamp: only used to measure how far behind this thread is
+                        DIAG.bn.append(time.time() - float(d["E"]) / 1000.0)
+                        continue
                     on_tick(name, d, time.time())
         except Exception as e:
             err("binance_" + name, e)
@@ -1224,10 +1247,14 @@ def bias_worker():
 
 
 def quote_worker():
+    last = 0.0
     while not STOP.is_set():
         EV.wait(0.05)
         EV.clear()
         now = time.time()
+        if last and now - last > DIAG.loop_gap:
+            DIAG.loop_gap = now - last
+        last = now
         for m in list(MK.values()):
             try:
                 if now >= m.end:
@@ -1236,6 +1263,9 @@ def quote_worker():
                     quote(m, now)
             except Exception as e:
                 err("quote", e)
+        dur = time.time() - now
+        if dur > DIAG.loop_dur:
+            DIAG.loop_dur = dur
         time.sleep(0.004)
 
 
@@ -1339,6 +1369,12 @@ def market_ws(m):
                 data = json.loads(raw)
                 for msg in (data if isinstance(data, list) else [data]):
                     if isinstance(msg, dict):
+                        try:
+                            ts = float(msg.get("timestamp") or 0)
+                            if ts > 1e12:
+                                DIAG.pm.append(time.time() - ts / 1000.0)
+                        except (TypeError, ValueError):
+                            pass
                         for x in ms:
                             on_market_msg(x, msg)
         except Exception as e:
@@ -1751,6 +1787,7 @@ def report_worker():
         try:
             s = summary()
             log.info(f"REPORT feeds: binance {PX.msgs} msgs (first to deliver: {dict(PX.wins)}), {PX.jumps} guard pulls, vol {PX.sig * math.sqrt(31536000) * 100:.0f}%/yr | heartbeat ok {RUN.hb_ok} fail {RUN.hb_fail} | pending results {len(PENDING)}")
+            log.info(diag_line())
             if TG_SUMMARY_MIN > 0 and time.time() - last_tg >= TG_SUMMARY_MIN * 60:
                 last_tg = time.time()
                 tg(s)
