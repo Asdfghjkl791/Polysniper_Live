@@ -54,7 +54,7 @@ from zoneinfo import ZoneInfo
 import requests
 import websocket
 
-VERSION = "4.3"
+VERSION = "4.4"
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s", stream=sys.stdout)
 log = logging.getLogger("mm")
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -361,24 +361,36 @@ class FX:
 
 
 def fx_jump(src, now, mid):
-    """note a 2bp-in-1s move on one exchange (as it reached us); called with FX.lock held"""
+    """note a 2bp-in-1s move on one exchange (as it reached us) and pair it with the same move on Binance, whichever came first;
+    called with FX.lock held"""
     h = FX.h1[src]
     h.append((now, mid))
     while h and now - h[0][0] > 1.0:
         h.popleft()
-    if len(h) > 1 and now >= FX.cool[src]:
-        mv = (mid / h[0][1] - 1) * 1e4
-        if abs(mv) >= 2.0:
-            FX.jumps[src].append((now, 1 if mv > 0 else -1))
-            FX.cool[src] = now + 1.0
-            if src == "bn":                 # pair it with the same move on the other exchanges, within a second either side
-                for o in ("cb", "kr"):
-                    for t, sg in reversed(FX.jumps[o]):
-                        if now - t > 1.5:
-                            break
-                        if sg == (1 if mv > 0 else -1):
-                            FX.leads[o].append(now - t)
-                            break
+    if len(h) < 2 or now < FX.cool[src]:
+        return
+    mv = (mid / h[0][1] - 1) * 1e4
+    if abs(mv) < 2.0:
+        return
+    sg = 1 if mv > 0 else -1
+    FX.cool[src] = now + 1.0
+    rec = [now, sg, False]
+    FX.jumps[src].append(rec)
+    others = ("cb", "kr") if src == "bn" else ("bn",)
+    for o in others:
+        for r in reversed(FX.jumps[o]):
+            if now - r[0] > 1.5:
+                break
+            if r[1] == sg and not (r[2] if src == "bn" else (len(r) > 3 and src in r[3])):
+                if src == "bn":                     # the other exchange showed it first
+                    r[2] = True
+                    FX.leads[o].append(now - r[0])
+                else:                               # Binance showed it first
+                    r.append(set()) if len(r) == 3 else None
+                    r[3].add(src)
+                    rec[2] = True
+                    FX.leads[src].append(r[0] - now)
+                break
 
 
 def fx_tick(src, mid, now):
