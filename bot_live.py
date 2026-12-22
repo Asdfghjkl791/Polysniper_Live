@@ -54,7 +54,7 @@ from zoneinfo import ZoneInfo
 import requests
 import websocket
 
-VERSION = "4.1"
+VERSION = "4.2"
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s", stream=sys.stdout)
 log = logging.getLogger("mm")
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -100,11 +100,18 @@ VARIANT_DEFS = {
     "copy":    dict(engine="copy", size=50, cap=150, minsz=1, serial=False, quiet=0),
     "copy5":   dict(engine="copy", size=5, cap=15, minsz=5, serial=False, quiet=0),
     "copyser": dict(engine="copy", size=50, cap=150, minsz=1, serial=True, quiet=0),
+    # the other paper bot's TAKER rule, on our fresh data: every 250 ms, buy a side at its best ask when fair - ask - taker fee >= margin;
+    # 50 shares, at most 100 net on one side, at most one order per side per second, held to the result. The order "arrives" after the delay
+    # and fills only against asks still shown then, at the decision's price or better; shares we took are not counted again until the book changes.
+    "tk3":     dict(engine="taker", margin=3, lat=0.25, size=50, cap=100, quiet=0),
+    "tk3s":    dict(engine="taker", margin=3, lat=0.5, size=50, cap=100, quiet=0),
+    "tk5":     dict(engine="taker", margin=5, lat=0.25, size=50, cap=100, quiet=0),
+    "tk3r":    dict(engine="taker", margin=3, lat=None, size=50, cap=100, quiet=0),   # delay = how long real orders take right now
     "old":     dict(min_edge=0, behind=0, fill_pause=0, reprice=1, quiet=0, price="old", after="pair"),
     "surv":    dict(min_edge=0, behind=0, fill_pause=0, reprice=1, quiet=0, price="fixed", after="survivor"),
     "survold": dict(min_edge=0, behind=0, fill_pause=0, reprice=1, quiet=0, price="old", after="survivor"),
 }
-PAPER_VARIANTS = [v.strip() for v in os.environ.get("PAPER_VARIANTS", "base,copy,copy5,copyser,surv,edge5").split(",") if v.strip() in VARIANT_DEFS]    # sit out a market if BTC moved less than this (bp, high-low) in the 5 min before it opens; 0 = off
+PAPER_VARIANTS = [v.strip() for v in os.environ.get("PAPER_VARIANTS", "base,copy,copy5,surv,tk3,tk3s,tk5,tk3r").split(",") if v.strip() in VARIANT_DEFS]    # sit out a market if BTC moved less than this (bp, high-low) in the 5 min before it opens; 0 = off
 CANCEL_MODE = os.environ.get("CANCEL_MODE", "batch").strip().lower()   # batch | single (Telegram /cancelmode)
 PAPER_TOO = on_("PAPER_TOO", "off")      # while real orders are on, also run a separate paper bot in the same markets (Telegram /paper on|off)
 REPRICE = int(envf("REPRICE", 1))       # move a resting order only when the price it wants is this many cents away (1 = every cent, as before)
@@ -604,6 +611,8 @@ class Mkt:
         self.sh = [0.0, 0.0]
         self.cost = [0.0, 0.0]
         self.kt = None                       # start line: Binance 60 s average before the open
+        self.tk_pend, self.tk_last, self.tk_t, self.tk_fee = [], [0.0, 0.0], 0.0, 0.0
+        self.taken = {}                      # (side, price) -> shares our paper taker already took there, until the book updates that level
         self.cq = [[], []]                   # the copy engine's own bids, per side
         self.cq_t = 0.0
         self.kt_old = None                   # OLD pricing's start line: BTC's price at the moment the market opened
@@ -622,6 +631,9 @@ class Mkt:
         self.rules = (f"behind={mcfg(self, 'behind')} fillpause={mcfg(self, 'fill_pause'):g} size={RUN.size:g} reprice={mcfg(self, 'reprice')} "
                       f"slowmargin={int(RUN.slow_margin)} slowguard={int(RUN.slow_guard)} minedge={mcfg(self, 'min_edge'):g} quiet={mcfg(self, 'quiet'):g} "
                       f"price={mcfg(self, 'price')} after={mcfg(self, 'after')} fill={mcfg(self, 'fill')}")
+        if self.cfg and self.cfg.get("engine") == "taker":
+            c = self.cfg
+            self.rules = f"engine=taker margin={c['margin']} delay={c['lat'] if c['lat'] is not None else 'real'} size={c['size']} cap={c['cap']} fee={TAKER_FEE}"
         if self.cfg and self.cfg.get("engine") == "copy":
             self.rules = f"engine=copy size={self.cfg['size']} cap={self.cfg['cap']} minsz={self.cfg['minsz']} serial={int(self.cfg['serial'])}"
         self.last_fill = [0.0, 0.0]         # when each side was last filled
@@ -1045,6 +1057,74 @@ def book_ok(m, now):
 
 
 COPY_LAT = 0.5
+TAKER_FEE = envf("TAKER_FEE", 0.05)     # Polymarket taker fee rate on these markets: fee per share = rate x p x (1 - p)
+
+
+def taker_arrive(m, o, now):
+    """a paper taker order reaches the exchange: it takes asks still shown now, cheapest first, up to its price and size"""
+    s, b, left = o["s"], m.book[o["s"]], o["size"]
+    got = cost = fee = 0.0
+    for q in sorted(p for p in b.asks if p <= o["px"]):
+        if left <= 1e-9:
+            break
+        avail = b.asks.get(q, 0.0) - m.taken.get((s, q), 0.0)
+        if avail <= 1e-9:
+            continue
+        f = min(left, avail)
+        m.taken[(s, q)] = m.taken.get((s, q), 0.0) + f
+        left -= f
+        got += f
+        cost += f * q / 100.0
+        fee += f * TAKER_FEE * (q / 100.0) * (1 - q / 100.0)
+    if got <= 0:
+        return
+    m.sh[s] += got
+    m.cost[s] += cost + fee                      # the fee is part of what the shares cost us
+    m.tk_fee += fee
+    m.fills += 1
+    db("insert into fills(ts,id,o,side,px,qty,src,live,variant) values(?,?,?,?,?,?,?,?,?)",
+       (now, f"tk-{int(o['t'] * 1000)}-{s}", m.o, s, round(100 * cost / got, 2), got, f"taker fee {fee:.4f} decided {o['t']:.3f} ask {o['px']}", 0, m.variant))
+
+
+def taker_quote(m, now):
+    """the other paper bot's taker rule (called with m.lock held)"""
+    c = m.cfg
+    for o in [o for o in m.tk_pend if now >= o["due"]]:
+        m.tk_pend.remove(o)
+        taker_arrive(m, o, now)
+    if now - m.tk_t < 0.25:
+        return
+    m.tk_t = now
+    bu, bd = m.book
+    if not book_ok(m, now) or not (m.o + START_S <= now < m.end - END_S):
+        return
+    mid = (bu.bb + bu.ba) / 2.0
+    if not (ZONE_LO <= mid <= ZONE_HI):
+        return
+    mod = model_up(m, now)
+    if mod is None or not m.bias_ok:
+        return
+    fu = max(0.01, min(0.99, mod + m.bias))
+    m.fair = fu
+    lat = c["lat"]
+    if lat is None:
+        L = lat_now()
+        lat = min(5.0, L) if L is not None else 0.5
+    for s in (0, 1):
+        if now - m.tk_last[s] < 1.0:
+            continue
+        ask = m.book[s].ba
+        if not (2 <= ask <= 97):
+            continue
+        f = (fu if s == 0 else 1.0 - fu) * 100.0
+        fee_c = 100.0 * TAKER_FEE * (ask / 100.0) * (1 - ask / 100.0)
+        if f - ask - fee_c < c["margin"] - 1e-9:
+            continue
+        size = min(float(c["size"]), c["cap"] - (m.sh[s] - m.sh[1 - s]))
+        if size < 1:
+            continue
+        m.tk_pend.append({"s": s, "px": ask, "size": size, "due": now + lat, "t": now})
+        m.tk_last[s] = now
 
 
 def copy_quote(m, now):
@@ -1150,6 +1230,9 @@ def quote(m, now):
                 m.quiet = False                  # not enough price history (just started): trade as normal
         if m.cfg and m.cfg.get("engine") == "copy":
             copy_quote(m, now)
+            return
+        if m.cfg and m.cfg.get("engine") == "taker":
+            taker_quote(m, now)
             return
         bu, bd = m.book
         okb = book_ok(m, now)
@@ -1287,6 +1370,10 @@ def on_market_msg(m, msg):
         b.bb = max(b.bids) if b.bids else 0
         b.ba = min(b.asks) if b.asks else 100
         b.ts = now
+        if m.taken:
+            s0 = m.tok.index(tok)
+            for k in [k for k in m.taken if k[0] == s0]:
+                del m.taken[k]
     elif et == "price_change":
         for ch in msg.get("price_changes") or []:
             tok = str(ch.get("asset_id"))
@@ -1295,6 +1382,8 @@ def on_market_msg(m, msg):
             b = m.book[m.tok.index(tok)]
             p, z = cents(ch["price"]), float(ch["size"])
             lv = b.bids if str(ch.get("side", "")).upper() == "BUY" else b.asks
+            if lv is b.asks and m.taken:
+                m.taken.pop((m.tok.index(tok), p), None)
             if z > 0:
                 lv[p] = z
             else:
@@ -1803,7 +1892,7 @@ HELP = ("commands:\n/status - where things stand\n/live off - no real orders; ke
         "/live - show the switches\n/pause - no new entries (what is held is still paired off)\n/resume - continue after /pause\n"
         "/stop - stop everything, paper included\n/start - continue after /stop\n/balance - cash and positions in the wallet\n/diag - check location, connection, keys, balance and signing (sends no order)\n/db - send the database file (every order and fill, with timings)\n/livedata [today] - live results + live markets and fills as CSV files\n/paperdata [today] - the same for paper\n"
         "/live on|off - real orders on or off (off = paper only)\n/paper on|off - while real orders are on, also run a paper bot in the same markets\n"
-        "/behind on|off|2 - never be the best bid (bid 1c, or 2c, under everyone else)\n/fillpause 2|off - after a fill, no new entry on that side for 2 s\n/reprice 2|off - move a resting order only when the price it wants is 2c away (fewer orders in flight)\n/size 10 - shares per order (never below the market's own minimum)\n/speedtest - how fast Polymarket is right now (3 real 1c orders, cancelled at once)\n/maxlag 0.5 - pause entries when orders take longer than this\n/reconnect - open a fresh connection to Polymarket\n/cancelmode batch|single - which way the bot cancels\n/slowmargin on|off - bid further under fair when real orders are slow\n/slowguard on|off - pull orders on a 1bp jump when real orders are slow\n/paperspeed real|fixed - paper orders take as long as real ones (real) or always the same (fixed)\n/livehours 0-9|off - real orders only in these Toronto hours\n/speedhours - real order speed by hour\n/minedge 5|off - new entries only where the bid is 5c+ under fair (pairing unchanged)\n/variants on|off - run the paper versions side by side (base, copy, copy5, copyser, surv, edge5; PAPER_VARIANTS picks)\n/variantdata [today|all|3d] - compare every version, with a CSV\n/probe on|off - automatic speed checks (one 1c order, cancelled at once) while not trading live\n/mintest 2 - try one real 2-share maker order at 1c, cancelled at once: does Polymarket take it?\n/rules - show the size and test rules\n/help")
+        "/behind on|off|2 - never be the best bid (bid 1c, or 2c, under everyone else)\n/fillpause 2|off - after a fill, no new entry on that side for 2 s\n/reprice 2|off - move a resting order only when the price it wants is 2c away (fewer orders in flight)\n/size 10 - shares per order (never below the market's own minimum)\n/speedtest - how fast Polymarket is right now (3 real 1c orders, cancelled at once)\n/maxlag 0.5 - pause entries when orders take longer than this\n/reconnect - open a fresh connection to Polymarket\n/cancelmode batch|single - which way the bot cancels\n/slowmargin on|off - bid further under fair when real orders are slow\n/slowguard on|off - pull orders on a 1bp jump when real orders are slow\n/paperspeed real|fixed - paper orders take as long as real ones (real) or always the same (fixed)\n/livehours 0-9|off - real orders only in these Toronto hours\n/speedhours - real order speed by hour\n/minedge 5|off - new entries only where the bid is 5c+ under fair (pairing unchanged)\n/variants on|off - run the paper versions side by side (base, copy, copy5, surv, tk3, tk3s, tk5, tk3r; PAPER_VARIANTS picks)\n/variantdata [today|all|3d] - compare every version, with a CSV\n/probe on|off - automatic speed checks (one 1c order, cancelled at once) while not trading live\n/mintest 2 - try one real 2-share maker order at 1c, cancelled at once: does Polymarket take it?\n/rules - show the size and test rules\n/help")
 
 
 def load_state():
@@ -2026,7 +2115,7 @@ def variant_report(which="today"):
         pcs = sorted(c for a, b, c in x if c)
         L.append(f"{k}: {len(x)} | {money(tot)} | {100 * tot / sh:+.2f}c | {100 * sum(a > 0 for a, b, c in x) / len(x):.0f}% | "
                  f"{pcs[len(pcs) // 2]:.1f}c" if pcs else f"{k}: {len(x)} | {money(tot)} | {100 * tot / sh:+.2f}c | {100 * sum(a > 0 for a, b, c in x) / len(x):.0f}% | -")
-    L.append("base = pair-only FIXED, copy = exact copy of the other bot (50 shares), copy5 = the same at 5 shares with the 5-share minimum, copyser = copy with real order timing, baseq = base with the other bot's fill rule, old = pair-only OLD, surv = survivor FIXED, survold = survivor OLD, edgeN = base but only enters N c+ under fair; main = your Telegram settings")
+    L.append("base = pair-only FIXED, copy = exact copy of the other bot (50 shares), copy5 = the same at 5 shares, tk3/tk3s/tk5/tk3r = the other bot's taker rule (3c at 0.25 s / 3c at 0.5 s / 5c at 0.25 s / 3c at real order speed), fees included, baseq = base with the other bot's fill rule, old = pair-only OLD, surv = survivor FIXED, survold = survivor OLD, edgeN = base but only enters N c+ under fair; main = your Telegram settings")
     b = io.StringIO(); w = csv.writer(b)
     w.writerow(["version", "market start (Toronto)", "winner", "result $", "up shares", "up cost $", "down shares", "down cost $", "pair cost (c)", "rules"])
     for lv, v, o, res, pnl, us, uc, ds, dc, rules in rows:
