@@ -54,8 +54,9 @@ from zoneinfo import ZoneInfo
 import requests
 import websocket
 
-VERSION = "4.9"
-logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s", stream=sys.stdout)
+VERSION = "5.0"
+COIN = os.environ.get("COIN", "BTC").strip().upper() or "BTC"      # set by the bot itself for its extra-coin processes; leave it unset in Railway
+logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] " + ("" if COIN == "BTC" else f"COIN {COIN} ") + "%(message)s", stream=sys.stdout)
 log = logging.getLogger("mm")
 logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("py_clob_client_v2").setLevel(logging.CRITICAL)   # we log rejected orders ourselves, once
@@ -66,6 +67,9 @@ on_ = lambda k, d: os.environ.get(k, d).strip().lower() in ("1", "true", "yes", 
 LIVE = on_("LIVE_ENABLED", "off")
 LIVE_SET = LIVE          # what Railway says, even if a check at start later turns real orders off
 POLY_PRIVATE_KEY = os.environ.get("POLY_PRIVATE_KEY", "").strip()
+if COIN != "BTC":            # extra coins are paper only: no key, no real orders, whatever the settings say
+    LIVE = LIVE_SET = False
+    POLY_PRIVATE_KEY = ""
 POLY_FUNDER = os.environ.get("POLY_FUNDER", "").strip()
 POLY_SIG_TYPE = int(os.environ.get("POLY_SIG_TYPE", "1"))
 SIZE = envf("ORDER_SHARES", 5)
@@ -138,7 +142,8 @@ BN_SECOND = on_("BN_SECOND", "on")         # second Binance connection: whicheve
 SIM_LAT = envf("SIM_LAT", 0.25)            # dry run only: pretend an order / cancel takes this long
 
 # the strategy (identical to the paper bot's "B5 f40 po .5s tw q10" / "TWIN q10"; change only after testing on paper)
-ASSET, TF = "BTC", 5
+ASSET, TF = COIN, 5
+SLUG = f"{COIN.lower()}-updown-5m-"
 LEN = TF * 60
 MARGIN_C = 3            # bid this many cents under fair
 STOP_AT = 0.4           # new entries only in the first 40% of the market
@@ -148,15 +153,16 @@ JUMP_BP, PULL_S = 2.0, 3.0
 MIN_ORDER = 5.0         # fallback minimum order size (shares) when Polymarket does not say; each market's own minimum is read when it opens
 FEED_STALE = 1.5        # seconds without a Binance price = stand aside
 BOOK_STALE = 5.0
+TAKER_FEE = envf("TAKER_FEE", 0.05)     # taker fee rate when a market does not state its own: fee per share = rate x p x (1 - p)
 
 GAMMA = "https://gamma-api.polymarket.com"
 DATA_API = "https://data-api.polymarket.com"
 CLOB_BASE = "https://clob.polymarket.com"
 PM_WS = "wss://ws-subscriptions-clob.polymarket.com/ws/market"
 USER_WS = "wss://ws-subscriptions-clob.polymarket.com/ws/user"
-BN_WS = "wss://data-stream.binance.vision/stream?streams=btcusdt@bookTicker/btcusdt@aggTrade"
-BN_WS2 = "wss://stream.binance.com:9443/stream?streams=btcusdt@bookTicker/btcusdt@aggTrade"
-BN_LAG_WS = "wss://data-stream.binance.vision/ws/btcusdt@miniTicker"
+BN_WS = f"wss://data-stream.binance.vision/stream?streams={COIN.lower()}usdt@bookTicker/{COIN.lower()}usdt@aggTrade"
+BN_WS2 = f"wss://stream.binance.com:9443/stream?streams={COIN.lower()}usdt@bookTicker/{COIN.lower()}usdt@aggTrade"
+BN_LAG_WS = f"wss://data-stream.binance.vision/ws/{COIN.lower()}usdt@miniTicker"
 TOR = ZoneInfo("America/Toronto")
 day_of = lambda t: datetime.fromtimestamp(t, TOR).strftime("%Y-%m-%d")
 hm = lambda t: datetime.fromtimestamp(t, TOR).strftime("%H:%M:%S")
@@ -295,6 +301,7 @@ def event(kind, note=""):
 # Levels more than TAPE_DEPTH cents from the best price are left out (no rule here ever trades there).
 #   T,recv,pm_ts,o,U|D,BUY|SELL,price,size               a trade print (taker side, on the token named)
 #   B,recv,mid                                           Binance BTCUSDT mid, when it changes (at most every 20 ms)
+#   F,recv,o,rate                                        the market's taker fee rate
 #   P,recv,o,price_to_beat                               official start price (Chainlink 60 s average at the open)
 #   R,recv,o,UP|DOWN,price_to_beat,final_price           market result
 import gzip, shutil
@@ -452,7 +459,7 @@ def tape_results_step(now, done):
             done[o] = True
             continue
         try:
-            arr = requests.get(f"{GAMMA}/events", params={"slug": f"btc-updown-5m-{o}"}, timeout=6).json()
+            arr = requests.get(f"{GAMMA}/events", params={"slug": f"{SLUG}{o}"}, timeout=6).json()
             op = [float(x) for x in json.loads(((arr[0].get("markets") or [{}])[0]).get("outcomePrices") or "[]")]
             meta = arr[0].get("eventMetadata") or {}
             if len(op) == 2 and max(op) >= 0.99:
@@ -532,7 +539,7 @@ def on_tick(name, d, now):
         PX.mid, PX.t = mid, now
         if now - TAPE.bn_t >= 0.02 and mid != TAPE.bn_mid or now - TAPE.bn_t >= 0.5:
             TAPE.bn_t, TAPE.bn_mid = now, mid
-            tape(f"B,{int(now * 1000)},{mid:.2f}")
+            tape(f"B,{int(now * 1000)},{mid:.8g}")
         with FX.lock:
             fx_jump("bn", now, mid)
         if not PX.sec or now - PX.sec[-1][0] >= 1.0:
@@ -712,7 +719,7 @@ def ptb_worker():
                 continue
             tried[o] = now
             try:
-                arr = requests.get(f"{GAMMA}/events", params={"slug": f"btc-updown-5m-{o}"}, timeout=6).json()
+                arr = requests.get(f"{GAMMA}/events", params={"slug": f"{SLUG}{o}"}, timeout=6).json()
                 v = (arr[0].get("eventMetadata") or {}).get("priceToBeat")
                 if v is None:
                     continue
@@ -1167,6 +1174,7 @@ class Mkt:
         self.kt = None                       # start line: Binance 60 s average before the open
         self.tk_pend, self.tk_last, self.tk_t, self.tk_fee = [], [0.0, 0.0], 0.0, 0.0
         self.tk_last_sell, self.tk_sold = [0.0, 0.0], [0.0, 0.0]
+        self.fee = RUN.market_fee             # this market's own taker fee rate, as Polymarket lists it
         self.pm_ts = 0.0                      # Polymarket's own time stamp on its latest message here (used by replays of the "fresh" rule)
         self.cl_start = None                  # Chainlink 60 s average at the open = the official start line
         self.taken = {}                      # (side, price) -> shares our paper taker already took there, until the book updates that level
@@ -1190,7 +1198,7 @@ class Mkt:
                       f"price={mcfg(self, 'price')} after={mcfg(self, 'after')} fill={mcfg(self, 'fill')}")
         if self.cfg and self.cfg.get("engine") == "taker":
             c = self.cfg
-            self.rules = (f"engine=taker margin={c['margin']} delay={c['lat'] if c['lat'] is not None else 'real'} size={c['size']} cap={c['cap']} fee={TAKER_FEE}"
+            self.rules = (f"engine=taker margin={c['margin']} delay={c['lat'] if c['lat'] is not None else 'real'} size={c['size']} cap={c['cap']} fee={self.fee:g}"
                           f" feed={c.get('feed', 'binance')} sells={int(bool(c.get('sell')))} model={c.get('model', 'nudged')} window={c.get('win', 'normal')}")
         if self.cfg and self.cfg.get("engine") == "copy":
             self.rules = f"engine=copy size={self.cfg['size']} cap={self.cfg['cap']} minsz={self.cfg['minsz']} serial={int(self.cfg['serial'])}"
@@ -1226,6 +1234,9 @@ class RUN:
     pause_until = 0.0
     manual_pause = False             # Telegram /pause: no new entries (positions are still paired off)
     halt = False                     # Telegram /stop: no orders at all, paper included
+    market_fee = TAKER_FEE
+    fee_known = False
+    no_market = False
     live_on = True                   # Telegram /live off: no REAL orders; the bot keeps trading on paper (dry run)
     paper_pnl = 0.0                  # paper results while real orders are off (live bot only)
     paper_mk = 0
@@ -1617,7 +1628,7 @@ def book_ok(m, now):
 
 
 COPY_LAT = 0.5
-TAKER_FEE = envf("TAKER_FEE", 0.05)     # Polymarket taker fee rate on these markets: fee per share = rate x p x (1 - p)
+
 
 
 def taker_arrive(m, o, now):
@@ -1637,7 +1648,7 @@ def taker_arrive(m, o, now):
             left -= f
             got += f
             cost += f * q / 100.0
-            fee += f * TAKER_FEE * (q / 100.0) * (1 - q / 100.0)
+            fee += f * m.fee * (q / 100.0) * (1 - q / 100.0)
         if got <= 0:
             return
         m.sh[s] -= got
@@ -1659,7 +1670,7 @@ def taker_arrive(m, o, now):
         left -= f
         got += f
         cost += f * q / 100.0
-        fee += f * TAKER_FEE * (q / 100.0) * (1 - q / 100.0)
+        fee += f * m.fee * (q / 100.0) * (1 - q / 100.0)
     if got <= 0:
         return
     m.sh[s] += got
@@ -1714,7 +1725,7 @@ def taker_quote(m, now):
         if not (2 <= ask <= 97):
             continue
         f = (fu if s == 0 else 1.0 - fu) * 100.0
-        fee_c = 100.0 * TAKER_FEE * (ask / 100.0) * (1 - ask / 100.0)
+        fee_c = 100.0 * m.fee * (ask / 100.0) * (1 - ask / 100.0)
         if f - ask - fee_c < c["margin"] - 1e-9:
             continue
         size = min(float(c["size"]), c["cap"] - (m.sh[s] - m.sh[1 - s]))
@@ -1731,7 +1742,7 @@ def taker_quote(m, now):
             if not (2 <= bid <= 97):
                 continue
             f = (fu if s == 0 else 1.0 - fu) * 100.0
-            fee_c = 100.0 * TAKER_FEE * (bid / 100.0) * (1 - bid / 100.0)
+            fee_c = 100.0 * m.fee * (bid / 100.0) * (1 - bid / 100.0)
             if bid - f - fee_c < c["margin"] - 1e-9:
                 continue
             m.tk_pend.append({"s": s, "px": bid, "size": min(float(c["size"]), held), "due": now + lat, "t": now, "sell": True})
@@ -2247,12 +2258,29 @@ def discover_worker():
                 if not need or now - tried.get(o, 0) < 4:
                     continue
                 tried[o] = now
-                arr = requests.get(f"{GAMMA}/events", params={"slug": f"btc-updown-5m-{o}"}, timeout=8).json()
+                arr = requests.get(f"{GAMMA}/events", params={"slug": f"{SLUG}{o}"}, timeout=8).json()
                 ev = arr[0] if isinstance(arr, list) and arr else {}
                 mk0 = (ev.get("markets") or [{}])[0]
                 toks = json.loads(mk0.get("clobTokenIds") or "[]")
                 if len(toks) != 2:
+                    if not RUN.no_market:
+                        RUN.no_market = True
+                        log.info(f"no {COIN} 5-minute market found at Polymarket ({SLUG}{o})")
                     continue
+                RUN.no_market = False
+                fs = mk0.get("feeSchedule") or {}
+                try:
+                    fee = float(fs.get("rate")) if mk0.get("feesEnabled", True) else 0.0
+                    if not 0 <= fee <= 0.2:
+                        raise ValueError(fee)
+                except (TypeError, ValueError):
+                    fee = TAKER_FEE
+                if not RUN.fee_known or fee != RUN.market_fee:
+                    log.info(f"{COIN} 5-minute markets: taker fee rate {fee:g} (Polymarket says feesEnabled={mk0.get('feesEnabled')}, feeSchedule={fs or 'not given, using the default'})")
+                    RUN.fee_known = True
+                RUN.market_fee = fee
+                if not any(k[0] == o for k in list(MK)):
+                    tape(f"F,{int(time.time() * 1000)},{o},{fee:g}")
                 for md, var in need:
                     m = Mkt(o, mk0.get("conditionId"), str(toks[0]), str(toks[1]), live=bool(md), variant=var)
                     try:
@@ -2316,7 +2344,7 @@ def settle_worker():
                 for od in [x for x in m.orders.values() if x["state"] in ("live", "dying")]:
                     sync_order(m, od)
             try:
-                arr = requests.get(f"{GAMMA}/events", params={"slug": f"btc-updown-5m-{m.o}"}, timeout=8).json()
+                arr = requests.get(f"{GAMMA}/events", params={"slug": f"{SLUG}{m.o}"}, timeout=8).json()
                 op = [float(x) for x in json.loads(((arr[0].get("markets") or [{}])[0]).get("outcomePrices") or "[]")]
                 meta = arr[0].get("eventMetadata") or {}
             except Exception as e:
@@ -2552,7 +2580,7 @@ HELP = ("commands:\n/status - where things stand\n/live off - no real orders; ke
         "/live - show the switches\n/pause - no new entries (what is held is still paired off)\n/resume - continue after /pause\n"
         "/stop - stop everything, paper included\n/start - continue after /stop\n/balance - cash and positions in the wallet\n/diag - check location, connection, keys, balance and signing (sends no order)\n/db - send the database file (every order and fill, with timings)\n/livedata [today] - live results + live markets and fills as CSV files\n/paperdata [today] - the same for paper\n"
         "/live on|off - real orders on or off (off = paper only)\n/paper on|off - while real orders are on, also run a paper bot in the same markets\n"
-        "/behind on|off|2 - never be the best bid (bid 1c, or 2c, under everyone else)\n/fillpause 2|off - after a fill, no new entry on that side for 2 s\n/reprice 2|off - move a resting order only when the price it wants is 2c away (fewer orders in flight)\n/size 10 - shares per order (never below the market's own minimum)\n/speedtest - how fast Polymarket is right now (3 real 1c orders, cancelled at once)\n/maxlag 0.5 - pause entries when orders take longer than this\n/reconnect - open a fresh connection to Polymarket\n/cancelmode batch|single - which way the bot cancels\n/slowmargin on|off - bid further under fair when real orders are slow\n/slowguard on|off - pull orders on a 1bp jump when real orders are slow\n/paperspeed real|fixed - paper orders take as long as real ones (real) or always the same (fixed)\n/livehours 0-9|off - real orders only in these Toronto hours\n/speedhours - real order speed by hour\n/minedge 5|off - new entries only where the bid is 5c+ under fair (pairing unchanged)\n/replay [hours] [rules] - test taker rules on the recording (/replay help)\n/tape [YYYY-MM-DD-HH] - market recording status, or send one hour of it\n/variants on|off - run the paper versions side by side (tk3, tk5, tk3r, tk3x, tk5x, lx3, lx1, lx3r, fx3; PAPER_VARIANTS picks)\n/variantdata [today|all|3d] - compare every version, with a CSV\n/probe on|off - automatic speed checks (one 1c order, cancelled at once) while not trading live\n/mintest 2 - try one real 2-share maker order at 1c, cancelled at once: does Polymarket take it?\n/rules - show the size and test rules\n/help")
+        "/behind on|off|2 - never be the best bid (bid 1c, or 2c, under everyone else)\n/fillpause 2|off - after a fill, no new entry on that side for 2 s\n/reprice 2|off - move a resting order only when the price it wants is 2c away (fewer orders in flight)\n/size 10 - shares per order (never below the market's own minimum)\n/speedtest - how fast Polymarket is right now (3 real 1c orders, cancelled at once)\n/maxlag 0.5 - pause entries when orders take longer than this\n/reconnect - open a fresh connection to Polymarket\n/cancelmode batch|single - which way the bot cancels\n/slowmargin on|off - bid further under fair when real orders are slow\n/slowguard on|off - pull orders on a 1bp jump when real orders are slow\n/paperspeed real|fixed - paper orders take as long as real ones (real) or always the same (fixed)\n/livehours 0-9|off - real orders only in these Toronto hours\n/speedhours - real order speed by hour\n/minedge 5|off - new entries only where the bid is 5c+ under fair (pairing unchanged)\n/coins [today|all|2d] - the paper takers on BTC, ETH, SOL and XRP side by side\n/replay [coin] [hours] [rules] - test taker rules on the recording (/replay help)\n/tape [YYYY-MM-DD-HH] - market recording status, or send one hour of it\n/variants on|off - run the paper versions side by side (tk3, tk5, tk3r, tk3x, tk5x, lx3, lx1, lx3r, fx3; PAPER_VARIANTS picks)\n/variantdata [today|all|3d] - compare every version, with a CSV\n/probe on|off - automatic speed checks (one 1c order, cancelled at once) while not trading live\n/mintest 2 - try one real 2-share maker order at 1c, cancelled at once: does Polymarket take it?\n/rules - show the size and test rules\n/help")
 
 
 def load_state():
@@ -2742,10 +2770,10 @@ def money(x):
     return f"{'+' if x >= 0 else '-'}${abs(x):.2f}"
 
 
-def variant_report(which="today"):
+def variant_report(which="today", path=None):
     """every version side by side: the main paper bot, each fixed paper version, and the live bot"""
     import csv, io
-    con = sqlite3.connect(DB_FILE[0], timeout=30)
+    con = sqlite3.connect(path or DB_FILE[0], timeout=30)
     since = datetime.now(TOR).replace(hour=0, minute=0, second=0, microsecond=0).timestamp() if which == "today" else (
         time.time() - 86400 * float(which[:-1]) if which.endswith("d") and which[:-1].replace(".", "").isdigit() else 0)
     rows = con.execute("select live, coalesce(variant,'main'), o, result, pnl, up_sh, up_cost, dn_sh, dn_cost, rules from markets "
@@ -2807,7 +2835,7 @@ def send_db():
 
 # ── replay: run taker rules over the recorded market (a separate low-priority process, so trading is never slowed) ──
 REPLAY_RULES = "tk3 tk5 tk3x tk5x 3c+fresh 5c+fresh 7c 3c@0.5 5c@0.5 lx3 fx3"
-REPLAY_HELP = ("/replay [hours] [rules] - test taker rules on the recorded market, e.g. /replay 24 or /replay 12 tk5 5c@0.5+fresh+sell\n"
+REPLAY_HELP = ("/replay [coin] [hours] [rules] - test taker rules on the recorded market, e.g. /replay 24, /replay eth 12 or /replay 12 tk5 5c@0.5+fresh+sell\n"
                "rule = tk3, tk5, tk3x, tk5x, lx3, lx1, fx3 or your own: 4c@0.3 = 4c edge, 0.3 s delay; add +fresh (+fresh0.1), +sell, +late (last minute), +exact")
 
 
@@ -2897,6 +2925,7 @@ def replay_step(k, t):
 def replay_run(files, after, rules, t_from):
     """returns (finished markets [(o, 'UP'/'DOWN', RepMkt)], info)"""
     live, wait, done = {}, {}, []
+    fees = {}
     lines = 0
     last = 0.0
     next_sig = 0.0
@@ -2945,6 +2974,8 @@ def replay_run(files, after, rules, t_from):
                         if t >= o + LEN or o in wait:
                             continue
                         k = live[o] = RepMkt(o, rules)
+                        for m in k.ms:
+                            m.fee = fees.get(o, fees.get("last", TAKER_FEE))
                         k.seen = t
                         if t > o + 5:
                             k.bad = True                # not recorded from its start
@@ -3019,6 +3050,8 @@ def replay_run(files, after, rules, t_from):
                             PX.sig = math.sqrt(q / (len(sc) - 1))
                         for o in [o for o in live if t >= o + LEN]:
                             wait[o] = live.pop(o)
+                elif tag == "F":
+                    fees[int(c[2])] = fees["last"] = float(c[3])
                 elif tag == "P":
                     o, v = int(c[2]), float(c[3])
                     PTB.got[o] = v
@@ -3040,7 +3073,7 @@ def replay_report(done, rules, info, took):
                 f"{info['noresult']} markets without a result yet)")
     half = done[len(done) // 2][0]
     tl = lambda o: datetime.fromtimestamp(o, TOR).strftime("%b %d %H:%M")
-    L = [f"REPLAY {tl(done[0][0])} to {tl(done[-1][0])} Toronto: {len(done)} markets, {info['lines'] / 1e6:.0f}M lines in {took / 60:.1f} min"
+    L = [f"REPLAY {COIN} {tl(done[0][0])} to {tl(done[-1][0])} Toronto: {len(done)} markets, {info['lines'] / 1e6:.0f}M lines in {took / 60:.1f} min"
          + (f", {info['gaps']} holes in the recording left out" if info["gaps"] else "")
          + (f", {info['skipped']} damaged lines" if info["skipped"] else ""),
          "rule: markets traded | result after fees | per share | luck range | 1st half / 2nd half"]
@@ -3102,6 +3135,64 @@ def replay_main(hours, names):
     print("REPLAYOUT " + json.dumps(txt), flush=True)
 
 
+COINS = [c for c in (x.strip().upper() for x in os.environ.get("COINS", "ETH,SOL,XRP").split(",")) if re.fullmatch(r"[A-Z]{2,6}", c) and c not in ("BTC", "OFF")]
+
+
+def coin_db(c):
+    return DB_PATH if c == COIN else os.path.join(os.path.dirname(DB_PATH) or ".", c.lower(), "mm.db")
+
+
+def coins_worker():
+    """the same paper takers on other coins' 5-minute markets, each in its own process, with no keys and no real orders"""
+    if COIN != "BTC" or not COINS:
+        return
+    ps, again = {}, {}
+    last = time.time()
+    time.sleep(20)
+    while not STOP.is_set():
+        for c in COINS:
+            p = ps.get(c)
+            if (p is None or p.poll() is not None) and time.time() >= again.get(c, 0):
+                if p is not None:
+                    log.warning(f"the {c} paper process stopped (code {p.returncode}); starting it again")
+                again[c] = time.time() + 60
+                env = {k: v for k, v in os.environ.items() if not k.startswith(("POLY_", "TELEGRAM_", "CHAINLINK_"))}
+                env.update(COIN=c, DB_PATH=coin_db(c), LIVE_ENABLED="off", COINS="off", TG_SUMMARY_MIN="0",
+                           PAPER_VARIANTS=os.environ.get("COIN_VARIANTS", "tk3,tk3s,tk5,tk3x,fx3,base"),
+                           TAPE_DEPTH=os.environ.get("COIN_TAPE_DEPTH", "6"), TAPE_KEEP_FREE_MB="2000", TAPE_DAYS="4")
+                try:
+                    os.makedirs(os.path.dirname(coin_db(c)) or ".", exist_ok=True)
+                    ps[c] = subprocess.Popen([sys.executable, os.path.abspath(__file__)], env=env)
+                    log.info(f"paper trading {c} 5-minute markets too (own process, no real orders)")
+                except Exception as e:
+                    err("coin start", e)
+        if time.time() - last > 1800:
+            last = time.time()
+            for l in coin_report("today").splitlines():
+                log.info("COINS | " + l)
+        STOP.wait(5)
+    for p in ps.values():
+        try:
+            p.terminate()
+        except Exception:
+            pass
+
+
+def coin_report(which="today"):
+    L = []
+    for c in ["BTC"] + COINS:
+        try:
+            if not os.path.exists(coin_db(c)):
+                L.append(f"{c}: nothing yet")
+                continue
+            t, _ = variant_report(which, coin_db(c))
+            ls = t.splitlines()
+            L += [f"{c} {ls[0]}"] + ["  " + x for x in ls[1:-1]] if len(ls) > 1 else [f"{c}: {ls[0]}"]
+        except Exception as e:
+            L.append(f"{c}: could not read ({type(e).__name__})")
+    return "\n".join(L)
+
+
 REPLAY_BUSY = threading.Lock()
 
 
@@ -3112,10 +3203,12 @@ def replay_start(args):
         return
     try:
         hours, names = 24.0, list(args)
+        coin = names.pop(0).upper() if names and names[0].upper() in ["BTC"] + COINS else "BTC"
         if names and re.fullmatch(r"\d+(\.\d+)?h?", names[0]):
             hours = float(names.pop(0).rstrip("h"))
         tg(f"replay of the last {hours:g} h started; the table comes here when it is done (a full day can take 10 minutes or more)")
         env = {k: v for k, v in os.environ.items() if not k.startswith(("POLY_", "TELEGRAM_", "CHAINLINK_"))}      # it needs no keys
+        env.update(COIN=coin, DB_PATH=coin_db(coin))
         r = subprocess.run([sys.executable, os.path.abspath(__file__), "--replay", str(hours)] + names[:16], env=env, capture_output=True, text=True, timeout=5400)
         out = [json.loads(l[10:]) for l in r.stdout.splitlines() if l.startswith("REPLAYOUT ")]
         txt = out[-1] if out else f"replay failed: {(r.stderr or r.stdout or 'no output').strip()[-600:]}"
@@ -3247,6 +3340,8 @@ def handle_cmd(text):
         if arg in ("on", "off"):
             RUN.variants_on = arg == "on"; save_state(); event("tg-variants", arg)
         tg(f"paper versions side by side: {'ON' if RUN.variants_on else 'off'} ({', '.join(PAPER_VARIANTS)}) - from the next market. /variantdata to compare")
+    elif cmd == "/coins":
+        POOL.submit(lambda a=arg: tg(coin_report(a or "today")))
     elif cmd == "/replay":
         if arg == "help":
             tg(REPLAY_HELP)
@@ -3427,7 +3522,7 @@ def startup_checks():
         # orders a previous run may have left in the market that is open right now
         try:
             o = window(time.time())
-            arr = requests.get(f"{GAMMA}/events", params={"slug": f"btc-updown-5m-{o}"}, timeout=8).json()
+            arr = requests.get(f"{GAMMA}/events", params={"slug": f"{SLUG}{o}"}, timeout=8).json()
             mk0 = (arr[0].get("markets") or [{}])[0] if arr else {}
             cond = mk0.get("conditionId")
             toks = json.loads(mk0.get("clobTokenIds") or "[]")
@@ -3687,7 +3782,7 @@ def main():
         workers.append(probe_worker)
     if TG_TOKEN and TG_CHAT:
         workers.append(telegram_worker)
-    workers += [coinbase_worker, kraken_worker, ptb_worker, tape_worker] + ([polybolt_worker] if POLY_PRIVATE_KEY else [])
+    workers += ([coinbase_worker, kraken_worker, coins_worker] if COIN == "BTC" else []) + [ptb_worker, tape_worker] + ([polybolt_worker] if POLY_PRIVATE_KEY else [])
     for w in workers:
         threading.Thread(target=w, daemon=True, name=w.__name__).start()
     event("start", f"v{VERSION} {'LIVE' if LIVE else 'DRY RUN'} size {RUN.size:g} cap {RUN.cap:g}")
