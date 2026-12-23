@@ -46,7 +46,7 @@ Railway variables (same names as the 50secmaker bot where they overlap)
     BEHIND_BID           0      1 = never be the best bid (bid 1c under everyone else's best); Telegram /behind changes it
     BN_SECOND            on     second Binance connection; whichever delivers a price first is used
 """
-import os, sys, time, json, math, sqlite3, threading, logging, signal, queue
+import os, sys, time, json, math, sqlite3, threading, logging, signal, queue, re, subprocess, zlib
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
@@ -54,7 +54,7 @@ from zoneinfo import ZoneInfo
 import requests
 import websocket
 
-VERSION = "4.8"
+VERSION = "4.9"
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s", stream=sys.stdout)
 log = logging.getLogger("mm")
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -290,13 +290,18 @@ def event(kind, note=""):
 #   M,recv,o,up_token,down_token                         a market we follow
 #   S,recv,pm_ts,o,U|D,bids,asks                         full book snapshot (price:size;price:size... cents, best first)
 #   C,recv,pm_ts,o,U|D,B|A,price,size,best_bid,best_ask  one price level changed (size 0 = gone)
+#   X,recv,pm_ts,o,U,B|A,price,size,best_bid,best_ask    a change on Up together with its exact mirror on Down (Down price = 100 - price, other side)
+#   K,recv,pm_ts,o,U|D,bids,asks                         our own copy of the book every 5 s, so a replay never drifts
+# Levels more than TAPE_DEPTH cents from the best price are left out (no rule here ever trades there).
 #   T,recv,pm_ts,o,U|D,BUY|SELL,price,size               a trade print (taker side, on the token named)
-#   B,recv,mid                                           Binance BTCUSDT mid, every 100 ms
+#   B,recv,mid                                           Binance BTCUSDT mid, when it changes (at most every 20 ms)
 #   P,recv,o,price_to_beat                               official start price (Chainlink 60 s average at the open)
 #   R,recv,o,UP|DOWN,price_to_beat,final_price           market result
 import gzip, shutil
 TAPE_ON = on_("TAPE", "on")
 TAPE_DAYS = envf("TAPE_DAYS", 7)
+TAPE_DEPTH = int(envf("TAPE_DEPTH", 15))
+TAPE_KEEP_FREE_MB = envf("TAPE_KEEP_FREE_MB", 1000)      # the oldest hours are deleted to keep this much of the disk free
 
 
 class TAPE:
@@ -306,6 +311,8 @@ class TAPE:
     lines = 0
     dropped = 0
     bn_t = 0.0
+    bn_mid = 0.0
+    snap_t = {}           # o -> when our own book copy was last written
     markets = {}          # o -> (up token, down token), for the results
 
 
@@ -327,11 +334,12 @@ def tape_worker():
             if now - last_check > 60:
                 last_check = now
                 os.makedirs(TAPE.dir, exist_ok=True)
-                free = shutil.disk_usage(TAPE.dir).free
-                for f in sorted(os.listdir(TAPE.dir)):              # keep TAPE_DAYS days
+                fs = sorted(f for f in os.listdir(TAPE.dir) if f.endswith(".csv.gz"))
+                for f in fs[:-1]:              # keep TAPE_DAYS days, and never let the recording fill the disk: the oldest hours go first
                     p = os.path.join(TAPE.dir, f)
-                    if now - os.path.getmtime(p) > TAPE_DAYS * 86400:
+                    if now - os.path.getmtime(p) > TAPE_DAYS * 86400 or shutil.disk_usage(TAPE.dir).free < TAPE_KEEP_FREE_MB * 1e6:
                         os.remove(p)
+                free = shutil.disk_usage(TAPE.dir).free
                 if free < 500e6:
                     if TAPE.status != "paused (disk nearly full)":
                         log.info(f"tape PAUSED: only {free / 1e6:.0f} MB free")
@@ -365,6 +373,25 @@ def tape_market(o, toks):
         tape(f"M,{int(time.time() * 1000)},{o},{toks[0]},{toks[1]}")
 
 
+def tape_book(tag, r, ts, o, sd, bids, asks):
+    bb, ba = max(bids, default=0), min(asks, default=100)
+    b = ";".join(f"{p}:{bids[p]:g}" for p in sorted(bids, reverse=True) if bb - p <= TAPE_DEPTH)
+    a = ";".join(f"{p}:{asks[p]:g}" for p in sorted(asks) if p - ba <= TAPE_DEPTH)
+    return f"{tag},{r},{ts},{o},{sd},{b},{a}"
+
+
+def tape_snap(m, now):
+    """our own copy of the book, every 5 s"""
+    if now - TAPE.snap_t.get(m.o, 0) < 5 or m.book[0].ts <= 0 or m.book[1].ts <= 0:
+        return
+    TAPE.snap_t[m.o] = now
+    if len(TAPE.snap_t) > 20:
+        for k in sorted(TAPE.snap_t)[:10]:
+            TAPE.snap_t.pop(k, None)
+    for i, sd in ((0, "U"), (1, "D")):
+        tape(tape_book("K", int(now * 1000), "", m.o, sd, m.book[i].bids, m.book[i].asks))
+
+
 def tape_msg(o, toks, msg, recv):
     """write one Polymarket market message to the tape"""
     et = msg.get("event_type")
@@ -375,18 +402,39 @@ def tape_msg(o, toks, msg, recv):
         if tok not in toks:
             return
         sd = "U" if tok == toks[0] else "D"
-        bids = sorted(((round(float(x["price"]) * 100), float(x["size"])) for x in msg.get("bids") or [] if float(x["size"]) > 0), reverse=True)
-        asks = sorted((round(float(x["price"]) * 100), float(x["size"])) for x in msg.get("asks") or [] if float(x["size"]) > 0)
-        tape(f"S,{r},{ts},{o},{sd},{';'.join(f'{p}:{z:g}' for p, z in bids)},{';'.join(f'{p}:{z:g}' for p, z in asks)}")
+        bids = {round(float(x["price"]) * 100): float(x["size"]) for x in msg.get("bids") or [] if float(x["size"]) > 0}
+        asks = {round(float(x["price"]) * 100): float(x["size"]) for x in msg.get("asks") or [] if float(x["size"]) > 0}
+        tape(tape_book("S", r, ts, o, sd, bids, asks))
     elif et == "price_change":
+        ups, downs = {}, []
         for ch in msg.get("price_changes") or []:
             tok = str(ch.get("asset_id"))
             if tok not in toks:
                 continue
-            sd = "U" if tok == toks[0] else "D"
             bb = round(float(ch["best_bid"]) * 100) if ch.get("best_bid") not in (None, "") else ""
             ba = round(float(ch["best_ask"]) * 100) if ch.get("best_ask") not in (None, "") else ""
-            tape(f"C,{r},{ts},{o},{sd},{'B' if str(ch.get('side', '')).upper() == 'BUY' else 'A'},{round(float(ch['price']) * 100)},{float(ch['size']):g},{bb},{ba}")
+            k = "B" if str(ch.get("side", "")).upper() == "BUY" else "A"
+            c = (k, round(float(ch["price"]) * 100), f"{float(ch['size']):g}", bb, ba)
+            if tok == toks[0]:
+                ups.setdefault(c, 0)
+                ups[c] += 1
+            else:
+                downs.append(c)
+        both = []
+        rest = []
+        for k, p, z, bb, ba in downs:
+            mir = ("A" if k == "B" else "B", 100 - p, z, 100 - ba if ba != "" else "", 100 - bb if bb != "" else "")
+            if ups.get(mir, 0) > 0:
+                ups[mir] -= 1
+                both.append(mir)
+            else:
+                rest.append((k, p, z, bb, ba))
+        for tag, sd, cs in (("X", "U", both), ("C", "U", [c for c, n in ups.items() for _ in range(n)]), ("C", "D", rest)):
+            for k, p, z, bb, ba in cs:
+                ref = bb if k == "B" else ba
+                if ref != "" and (ref - p if k == "B" else p - ref) > TAPE_DEPTH:
+                    continue
+                tape(f"{tag},{r},{ts},{o},{sd},{k},{p},{z},{bb},{ba}")
     elif et == "last_trade_price":
         tok = str(msg.get("asset_id"))
         if tok not in toks:
@@ -482,8 +530,8 @@ def on_tick(name, d, now):
         while h and now - h[0][0] > 1.0:
             h.popleft()
         PX.mid, PX.t = mid, now
-        if now - TAPE.bn_t >= 0.1:
-            TAPE.bn_t = now
+        if now - TAPE.bn_t >= 0.02 and mid != TAPE.bn_mid or now - TAPE.bn_t >= 0.5:
+            TAPE.bn_t, TAPE.bn_mid = now, mid
             tape(f"B,{int(now * 1000)},{mid:.2f}")
         with FX.lock:
             fx_jump("bn", now, mid)
@@ -1119,6 +1167,7 @@ class Mkt:
         self.kt = None                       # start line: Binance 60 s average before the open
         self.tk_pend, self.tk_last, self.tk_t, self.tk_fee = [], [0.0, 0.0], 0.0, 0.0
         self.tk_last_sell, self.tk_sold = [0.0, 0.0], [0.0, 0.0]
+        self.pm_ts = 0.0                      # Polymarket's own time stamp on its latest message here (used by replays of the "fresh" rule)
         self.cl_start = None                  # Chainlink 60 s average at the open = the official start line
         self.taken = {}                      # (side, price) -> shares our paper taker already took there, until the book updates that level
         self.cq = [[], []]                   # the copy engine's own bids, per side
@@ -1630,6 +1679,8 @@ def taker_quote(m, now):
     if now - m.tk_t < 0.25:
         return
     m.tk_t = now
+    if c.get("fresh") and now - m.pm_ts > c["fresh"]:      # "fresh": sit out while Polymarket's latest message is older than this
+        return
     bu, bd = m.book
     win = c.get("win", "normal")
     if win == "late":
@@ -2068,6 +2119,11 @@ def market_ws(m):
                             pass
                         for x in ms:
                             on_market_msg(x, msg)
+                if ms:
+                    try:
+                        tape_snap(ms[0], recv)
+                    except Exception as e:
+                        err("tape snap", e)
         except Exception as e:
             if mine():
                 err("market_ws", e)
@@ -2496,7 +2552,7 @@ HELP = ("commands:\n/status - where things stand\n/live off - no real orders; ke
         "/live - show the switches\n/pause - no new entries (what is held is still paired off)\n/resume - continue after /pause\n"
         "/stop - stop everything, paper included\n/start - continue after /stop\n/balance - cash and positions in the wallet\n/diag - check location, connection, keys, balance and signing (sends no order)\n/db - send the database file (every order and fill, with timings)\n/livedata [today] - live results + live markets and fills as CSV files\n/paperdata [today] - the same for paper\n"
         "/live on|off - real orders on or off (off = paper only)\n/paper on|off - while real orders are on, also run a paper bot in the same markets\n"
-        "/behind on|off|2 - never be the best bid (bid 1c, or 2c, under everyone else)\n/fillpause 2|off - after a fill, no new entry on that side for 2 s\n/reprice 2|off - move a resting order only when the price it wants is 2c away (fewer orders in flight)\n/size 10 - shares per order (never below the market's own minimum)\n/speedtest - how fast Polymarket is right now (3 real 1c orders, cancelled at once)\n/maxlag 0.5 - pause entries when orders take longer than this\n/reconnect - open a fresh connection to Polymarket\n/cancelmode batch|single - which way the bot cancels\n/slowmargin on|off - bid further under fair when real orders are slow\n/slowguard on|off - pull orders on a 1bp jump when real orders are slow\n/paperspeed real|fixed - paper orders take as long as real ones (real) or always the same (fixed)\n/livehours 0-9|off - real orders only in these Toronto hours\n/speedhours - real order speed by hour\n/minedge 5|off - new entries only where the bid is 5c+ under fair (pairing unchanged)\n/tape [YYYY-MM-DD-HH] - market recording status, or send one hour of it\n/variants on|off - run the paper versions side by side (tk3, tk5, tk3r, tk3x, tk5x, lx3, lx1, lx3r, fx3; PAPER_VARIANTS picks)\n/variantdata [today|all|3d] - compare every version, with a CSV\n/probe on|off - automatic speed checks (one 1c order, cancelled at once) while not trading live\n/mintest 2 - try one real 2-share maker order at 1c, cancelled at once: does Polymarket take it?\n/rules - show the size and test rules\n/help")
+        "/behind on|off|2 - never be the best bid (bid 1c, or 2c, under everyone else)\n/fillpause 2|off - after a fill, no new entry on that side for 2 s\n/reprice 2|off - move a resting order only when the price it wants is 2c away (fewer orders in flight)\n/size 10 - shares per order (never below the market's own minimum)\n/speedtest - how fast Polymarket is right now (3 real 1c orders, cancelled at once)\n/maxlag 0.5 - pause entries when orders take longer than this\n/reconnect - open a fresh connection to Polymarket\n/cancelmode batch|single - which way the bot cancels\n/slowmargin on|off - bid further under fair when real orders are slow\n/slowguard on|off - pull orders on a 1bp jump when real orders are slow\n/paperspeed real|fixed - paper orders take as long as real ones (real) or always the same (fixed)\n/livehours 0-9|off - real orders only in these Toronto hours\n/speedhours - real order speed by hour\n/minedge 5|off - new entries only where the bid is 5c+ under fair (pairing unchanged)\n/replay [hours] [rules] - test taker rules on the recording (/replay help)\n/tape [YYYY-MM-DD-HH] - market recording status, or send one hour of it\n/variants on|off - run the paper versions side by side (tk3, tk5, tk3r, tk3x, tk5x, lx3, lx1, lx3r, fx3; PAPER_VARIANTS picks)\n/variantdata [today|all|3d] - compare every version, with a CSV\n/probe on|off - automatic speed checks (one 1c order, cancelled at once) while not trading live\n/mintest 2 - try one real 2-share maker order at 1c, cancelled at once: does Polymarket take it?\n/rules - show the size and test rules\n/help")
 
 
 def load_state():
@@ -2749,6 +2805,332 @@ def send_db():
         tg(f"database not sent: {str(e)[:150]}")
 
 
+# ── replay: run taker rules over the recorded market (a separate low-priority process, so trading is never slowed) ──
+REPLAY_RULES = "tk3 tk5 tk3x tk5x 3c+fresh 5c+fresh 7c 3c@0.5 5c@0.5 lx3 fx3"
+REPLAY_HELP = ("/replay [hours] [rules] - test taker rules on the recorded market, e.g. /replay 24 or /replay 12 tk5 5c@0.5+fresh+sell\n"
+               "rule = tk3, tk5, tk3x, tk5x, lx3, lx1, fx3 or your own: 4c@0.3 = 4c edge, 0.3 s delay; add +fresh (+fresh0.1), +sell, +late (last minute), +exact")
+
+
+def replay_rule(name):
+    """'tk5' or '4c@0.3+fresh+sell' -> the rule's settings; None if not understood"""
+    if name in VARIANT_DEFS:
+        c = dict(VARIANT_DEFS[name])
+        if c.get("engine") != "taker" or c.get("feed") == "fast":
+            return None                     # Coinbase / Kraken prices are not on the tape
+        if c["lat"] is None:
+            c["lat"] = 0.5
+        return c
+    head, *adds = name.split("+")
+    mt = re.fullmatch(r"(\d+(?:\.\d+)?)c(?:@(\d+(?:\.\d+)?))?", head)
+    if not mt:
+        return None
+    c = dict(engine="taker", margin=float(mt.group(1)), lat=float(mt.group(2) or 0.25), size=50, cap=100, quiet=0)
+    for a in adds:
+        f = re.fullmatch(r"fresh(\d*\.?\d+)?", a)
+        if f:
+            c["fresh"] = float(f.group(1) or 0.25)
+        elif a == "sell":
+            c["sell"] = True
+        elif a == "late":
+            c["win"], c["model"] = "late", "exact"
+        elif a == "exact":
+            c["model"] = "exact"
+        else:
+            return None
+    return c
+
+
+def tape_read(path):
+    """lines of one hour file; the last piece may still be being written"""
+    try:
+        with gzip.open(path, "rt") as fh:
+            for ln in fh:
+                yield ln
+    except (EOFError, OSError, zlib.error):
+        return
+
+
+class RepMkt:
+    """one market during a replay: one book, one Mkt per rule"""
+    def __init__(self, o, rules):
+        self.o, self.end = o, o + LEN
+        self.ms = []
+        for name, cfg in rules:
+            m = Mkt(o, "", "U", "D", live=False)
+            m.variant, m.cfg = name, cfg
+            if self.ms:
+                m.book = self.ms[0].book
+            self.ms.append(m)
+        self.book = self.ms[0].book
+        self.due = 0.0                       # earliest order on its way (0 = none)
+        self.next = 0.0
+        self.bad = False
+        self.seen = 0.0                      # first line seen
+
+
+def replay_step(k, t):
+    """one decision, every 250 ms: the nudge toward the market first, then every rule"""
+    m0 = k.ms[0]
+    if m0.kt is None:
+        pts = [p for ts, p in PX.sec if k.o - 60 <= ts < k.o]
+        if len(pts) < 45:
+            k.bad = True                     # recording started too late for this market's start line
+            return
+        for m in k.ms:
+            m.kt = sum(pts) / len(pts)
+    mod = model_up(m0, t)
+    if mod is not None and book_ok(m0, t) and t >= PX.pull_until:
+        gap = (m0.book[0].bb + m0.book[0].ba) / 200.0 - mod
+        b = gap if not m0.bias_ok else m0.bias + 0.02 * (gap - m0.bias)
+        b = max(-0.1, min(0.1, b))
+        for m in k.ms:
+            m.bias, m.bias_ok = b, True
+    due = 0.0
+    for m in k.ms:
+        taker_quote(m, t)
+        for od in m.tk_pend:
+            if not due or od["due"] < due:
+                due = od["due"]
+    k.due = due
+
+
+def replay_run(files, after, rules, t_from):
+    """returns (finished markets [(o, 'UP'/'DOWN', RepMkt)], info)"""
+    live, wait, done = {}, {}, []
+    lines = 0
+    last = 0.0
+    next_sig = 0.0
+    gaps = skipped = 0
+    side = {"U": 0, "D": 1}
+    todo = []                                           # markets whose 250 ms decision is waiting for the rest of the same message
+
+    def result(o, res):
+        k = wait.pop(o, None) or live.pop(o, None)
+        if k is not None and not k.bad:
+            done.append((o, res, k))
+
+    for fi, path in enumerate(files + after):
+        tail = fi >= len(files)                         # later files: only for results still missing
+        if tail and not wait:
+            break
+        for ln in tape_read(path):
+            c = ln.rstrip("\n").split(",")
+            tag = c[0]
+            if tail:
+                if tag == "R":
+                    result(int(c[2]), c[3])
+                    if not wait:
+                        break
+                continue
+            lines += 1
+            try:
+                t = int(c[1]) / 1000.0
+                if last and t - last > 5.0:             # a hole in the recording: every market open in it is left out
+                    gaps += 1
+                    for k in live.values():
+                        k.bad = True
+                    PX.h1.clear()
+                if t > last:
+                    last = t
+                    if todo:                            # everything that arrived together is in the books now: decide, before anything newer is read
+                        for k2, t2 in todo:
+                            replay_step(k2, t2)
+                        todo.clear()
+                else:
+                    t = last
+                if tag in ("C", "X", "S", "K"):
+                    o = int(c[3])
+                    k = live.get(o)
+                    if k is None:
+                        if t >= o + LEN or o in wait:
+                            continue
+                        k = live[o] = RepMkt(o, rules)
+                        k.seen = t
+                        if t > o + 5:
+                            k.bad = True                # not recorded from its start
+                    if t >= k.end:
+                        continue
+                    if k.due and t >= k.due:            # orders that reach the exchange before this update
+                        nd = 0.0
+                        for m in k.ms:
+                            for od in [x for x in m.tk_pend if x["due"] <= t]:
+                                m.tk_pend.remove(od)
+                                taker_arrive(m, od, od["due"])
+                            for od in m.tk_pend:
+                                if not nd or od["due"] < nd:
+                                    nd = od["due"]
+                        k.due = nd
+                    if tag == "C" or tag == "X":
+                        i, isb, p, z = side[c[4]], c[5] == "B", int(c[6]), float(c[7])
+                        ups = [(i, isb, p, c[8], c[9])]
+                        if tag == "X":
+                            ups.append((1 - i, not isb, 100 - p, 100 - int(c[9]) if c[9] else "", 100 - int(c[8]) if c[8] else ""))
+                        for i, isb, p, bb, ba in ups:
+                            b = k.book[i]
+                            lv = b.bids if isb else b.asks
+                            if z > 0:
+                                lv[p] = z
+                            else:
+                                lv.pop(p, None)
+                            b.bb = int(bb) if bb != "" else max(b.bids, default=0)
+                            b.ba = (int(ba) if ba != "" else min(b.asks, default=100)) or 100
+                            b.ts = t
+                            key = ("b", i, p) if isb else (i, p)
+                            for m in k.ms:
+                                if m.taken:
+                                    m.taken.pop(key, None)
+                    else:
+                        i = side[c[4]]
+                        b = k.book[i]
+                        b.bids = {int(x.split(":")[0]): float(x.split(":")[1]) for x in c[5].split(";") if x}
+                        b.asks = {int(x.split(":")[0]): float(x.split(":")[1]) for x in c[6].split(";") if x}
+                        b.bb, b.ba = max(b.bids, default=0), min(b.asks, default=100)
+                        b.ts = t
+                        if tag == "S":
+                            for m in k.ms:
+                                for key in [x for x in m.taken if x[0] == i or (x[0] == "b" and x[1] == i)]:
+                                    del m.taken[key]
+                    if c[2]:
+                        pm = int(c[2]) / 1000.0
+                        for m in k.ms:
+                            m.pm_ts = pm
+                    if t >= k.next and t >= o and not k.bad:
+                        k.next = t + 0.25
+                        todo.append((k, t))
+                elif tag == "B":
+                    mid = float(c[2])
+                    h = PX.h1
+                    h.append((t, mid))
+                    while h and t - h[0][0] > 1.0:
+                        h.popleft()
+                    PX.mid, PX.t = mid, t
+                    if not PX.sec or t - PX.sec[-1][0] >= 1.0:
+                        PX.sec.append((t, mid))
+                    if len(h) > 1 and abs(mid / h[0][1] - 1) * 1e4 >= JUMP_BP and t > PX.pull_until - PULL_S + 1.0:
+                        PX.pull_until = t + PULL_S
+                    if t >= next_sig:
+                        next_sig = t + 1.0
+                        sc = list(PX.sec)[-600:]
+                        if len(sc) >= 120:
+                            q = 0.0
+                            for (t0, p0), (t1, p1) in zip(sc, sc[1:]):
+                                r = math.log(p1 / p0) / math.sqrt(max(0.5, t1 - t0))
+                                q += r * r
+                            PX.sig = math.sqrt(q / (len(sc) - 1))
+                        for o in [o for o in live if t >= o + LEN]:
+                            wait[o] = live.pop(o)
+                elif tag == "P":
+                    o, v = int(c[2]), float(c[3])
+                    PTB.got[o] = v
+                    a, n = bn_avg(o - 60, o)
+                    if a and n >= 45:
+                        PTB.basis = v / a if PTB.basis == 0 else PTB.basis + 0.3 * (v / a - PTB.basis)
+                elif tag == "R":
+                    result(int(c[2]), c[3])
+            except (ValueError, IndexError):
+                skipped += 1
+    done = [x for x in done if x[0] >= t_from]
+    done.sort(key=lambda x: x[0])
+    return done, dict(lines=lines, gaps=gaps, skipped=skipped, noresult=len(wait))
+
+
+def replay_report(done, rules, info, took):
+    if not done:
+        return (f"replay: no complete market in the recording ({info['lines']} lines read, {info['gaps']} holes, "
+                f"{info['noresult']} markets without a result yet)")
+    half = done[len(done) // 2][0]
+    tl = lambda o: datetime.fromtimestamp(o, TOR).strftime("%b %d %H:%M")
+    L = [f"REPLAY {tl(done[0][0])} to {tl(done[-1][0])} Toronto: {len(done)} markets, {info['lines'] / 1e6:.0f}M lines in {took / 60:.1f} min"
+         + (f", {info['gaps']} holes in the recording left out" if info["gaps"] else "")
+         + (f", {info['skipped']} damaged lines" if info["skipped"] else ""),
+         "rule: markets traded | result after fees | per share | luck range | 1st half / 2nd half"]
+    mine = {}
+    try:                                                     # what the bot's own paper versions made in the same markets
+        con = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True, timeout=30)
+        for v, o, p in con.execute("select variant, o, pnl from markets where live=0 and pnl is not null and o>=? and o<=?", (done[0][0], done[-1][0])):
+            mine.setdefault(v, {})[o] = p
+        con.close()
+    except Exception as e:
+        log.info(f"replay: could not read the bot's own results: {e}")
+    chk = []
+    for i, (name, cfg) in enumerate(rules):
+        x = []
+        for o, res, k in done:
+            m = k.ms[i]
+            if m.fills:
+                x.append((o, m.sh[0 if res == "UP" else 1] - m.cost[0] - m.cost[1], m.sh[0] + m.sh[1] + 2 * sum(m.tk_sold)))
+        if not x:
+            L.append(f"{name}: no trades")
+            continue
+        tot, sh = sum(a[1] for a in x), sum(a[2] for a in x)
+        mean = tot / len(x)
+        sd = math.sqrt(sum((a[1] - mean) ** 2 for a in x) / max(1, len(x) - 1))
+        L.append(f"{name}: {len(x)} | {money(tot)} | {100 * tot / max(sh, 1e-9):+.1f}c | +/-${2 * sd * math.sqrt(len(x)):.0f} | "
+                 f"{money(sum(a[1] for a in x if a[0] < half))} / {money(sum(a[1] for a in x if a[0] >= half))}")
+        if name in mine and VARIANT_DEFS[name].get("lat") is not None:
+            os_ = {o for o, _, _ in done}
+            chk.append(f"{name} replay {money(tot)} vs bot {money(sum(p for o, p in mine[name].items() if o in os_))}")
+    if chk:
+        L.append("check against the bot's own paper results in the same markets: " + "; ".join(chk))
+    L.append("A result inside its luck range proves nothing. With many rules tested, the best one is partly luck: retest it on later days.")
+    return "\n".join(L)
+
+
+def replay_main(hours, names):
+    """the separate process"""
+    global db
+    try:
+        os.nice(19)
+    except OSError:
+        pass
+    db = lambda *a, **k: None
+    t0 = time.time()
+    names = names or REPLAY_RULES.split()
+    rules = [(n, replay_rule(n)) for n in names]
+    bad = [n for n, c in rules if c is None]
+    rules = [(n, c) for n, c in rules if c is not None]
+    if not rules:
+        print("REPLAYOUT " + json.dumps("no usable rule. " + REPLAY_HELP), flush=True)
+        return
+    t_from = t0 - hours * 3600
+    stamp = lambda t: datetime.fromtimestamp(t, timezone.utc).strftime("%Y-%m-%d-%H") + ".csv.gz"
+    fs = sorted(f for f in os.listdir(TAPE.dir) if f.endswith(".csv.gz") and f >= stamp(t_from - 900)) if os.path.isdir(TAPE.dir) else []
+    done, info = replay_run([os.path.join(TAPE.dir, f) for f in fs], [], rules, t_from)
+    txt = replay_report(done, rules, info, time.time() - t0)
+    if bad:
+        txt += "\nnot understood or not on the recording: " + ", ".join(bad)
+    print("REPLAYOUT " + json.dumps(txt), flush=True)
+
+
+REPLAY_BUSY = threading.Lock()
+
+
+def replay_start(args):
+    """runs the replay in its own process and sends the table to Telegram and the log"""
+    if not REPLAY_BUSY.acquire(blocking=False):
+        tg("a replay is already running")
+        return
+    try:
+        hours, names = 24.0, list(args)
+        if names and re.fullmatch(r"\d+(\.\d+)?h?", names[0]):
+            hours = float(names.pop(0).rstrip("h"))
+        tg(f"replay of the last {hours:g} h started; the table comes here when it is done (a full day can take 10 minutes or more)")
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("POLY_", "TELEGRAM_", "CHAINLINK_"))}      # it needs no keys
+        r = subprocess.run([sys.executable, os.path.abspath(__file__), "--replay", str(hours)] + names[:16], env=env, capture_output=True, text=True, timeout=5400)
+        out = [json.loads(l[10:]) for l in r.stdout.splitlines() if l.startswith("REPLAYOUT ")]
+        txt = out[-1] if out else f"replay failed: {(r.stderr or r.stdout or 'no output').strip()[-600:]}"
+        for l in txt.splitlines():
+            log.info("REPLAY | " + l)
+        tg(txt)
+    except subprocess.TimeoutExpired:
+        tg("replay stopped after 90 minutes: ask for fewer hours")
+    except Exception as e:
+        err("replay", e)
+        tg(f"replay failed: {type(e).__name__}: {e}")
+    finally:
+        REPLAY_BUSY.release()
+
+
 def handle_cmd(text):
     parts = text.strip().lower().split()
     cmd, arg = parts[0].split("@")[0], (parts[1] if len(parts) > 1 else "")
@@ -2865,6 +3247,11 @@ def handle_cmd(text):
         if arg in ("on", "off"):
             RUN.variants_on = arg == "on"; save_state(); event("tg-variants", arg)
         tg(f"paper versions side by side: {'ON' if RUN.variants_on else 'off'} ({', '.join(PAPER_VARIANTS)}) - from the next market. /variantdata to compare")
+    elif cmd == "/replay":
+        if arg == "help":
+            tg(REPLAY_HELP)
+        else:
+            threading.Thread(target=replay_start, args=(parts[1:],), daemon=True).start()
     elif cmd == "/tape":
         if not arg:
             tg(tape_line().replace("REPORT ", "") + "\n/tape YYYY-MM-DD-HH sends that hour's file (UTC)")
@@ -3311,4 +3698,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if len(sys.argv) > 2 and sys.argv[1] == "--replay":
+        replay_main(float(sys.argv[2]), sys.argv[3:])
+    else:
+        main()
