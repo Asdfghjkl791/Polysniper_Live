@@ -54,7 +54,7 @@ from zoneinfo import ZoneInfo
 import requests
 import websocket
 
-VERSION = "4.6"
+VERSION = "4.7"
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s", stream=sys.stdout)
 log = logging.getLogger("mm")
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -489,6 +489,56 @@ def kraken_worker():
         back = min(60.0, back * 2)
 
 
+CHAINLINK_KEY = os.environ.get("CHAINLINK_API_KEY", "").strip()   # optional: a Chainlink Data Streams key ID for the live average feed
+
+
+class PTB:
+    """official start prices ('price to beat') read from Polymarket for each market: the start line without the live feed,
+    and, compared with Binance over the same minute, the Binance -> Chainlink conversion"""
+    got = {}                    # market start -> official start price
+    first_seen = deque(maxlen=200)   # seconds after the open when it was first published
+    basis = 0.0
+    n = 0
+
+
+def ptb_worker():
+    tried = {}
+    while not STOP.is_set():
+        time.sleep(2.0)
+        now = time.time()
+        for o in sorted({k[0] for k in list(MK)}):
+            if o in PTB.got or now < o + 3 or now - tried.get(o, 0) < 5:
+                continue
+            tried[o] = now
+            try:
+                arr = requests.get(f"{GAMMA}/events", params={"slug": f"btc-updown-5m-{o}"}, timeout=6).json()
+                v = (arr[0].get("eventMetadata") or {}).get("priceToBeat")
+                if v is None:
+                    continue
+                v = float(v)
+                PTB.got[o] = v
+                PTB.first_seen.append(now - o)
+                a, n = bn_avg(o - 60, o)
+                if a and n >= 45:
+                    b = v / a
+                    PTB.basis = b if PTB.basis == 0 else PTB.basis + 0.3 * (b - PTB.basis)
+                    PTB.n += 1
+            except Exception as e:
+                err("price to beat", e)
+        if len(PTB.got) > 400:
+            for o in sorted(PTB.got)[:200]:
+                PTB.got.pop(o, None)
+        if len(tried) > 400:
+            tried.clear()
+
+
+def cur_basis():
+    """Binance -> Chainlink: from the live average feed if it streams, otherwise from official start prices"""
+    if TW.basis > 0 and TW.pts and time.time() - TW.pts[-1][0] < 30:
+        return TW.basis
+    return PTB.basis
+
+
 class TW:
     """Polymarket's live Chainlink BTC/USD 60-second average (what these markets settle on)"""
     lock = threading.Lock()
@@ -538,7 +588,10 @@ def polybolt_worker():
             cr = clob().creds
             ws = websocket.create_connection("wss://ws-live-v2.polymarket.com/ws", timeout=10)
             ws.settimeout(10)
-            ws.send(json.dumps({"op": "auth", "rid": "a1", "auth": {"apiKey": cr.api_key, "secret": cr.api_secret, "passphrase": cr.api_passphrase}}))
+            au = {"apiKey": cr.api_key, "secret": cr.api_secret, "passphrase": cr.api_passphrase}
+            if CHAINLINK_KEY:
+                au["chainlink_api_key"] = CHAINLINK_KEY
+            ws.send(json.dumps({"op": "auth", "rid": "a1", "auth": au}))
             ws.send(json.dumps({"op": "subscribe", "rid": "s1", "subscriptions": [
                 {"channel": "price.crypto.twap", "filter": {"symbol": "btcusd", "window_seconds": 60}}]}))
             TW.status = "connected"
@@ -562,9 +615,11 @@ def polybolt_worker():
                     d = json.loads(raw)
                 except ValueError:
                     continue
-                if d.get("channel") != "price.crypto.twap":
-                    if d.get("op") in ("error",) or d.get("error"):
-                        TW.status = f"error: {str(d)[:120]}"
+                if d.get("channel") != "price.crypto.twap" or d.get("op") == "error":
+                    if d.get("op") == "error" or d.get("error"):
+                        TW.status = f"refused ({d.get('code', '?')})" if d.get("code") else f"error: {str(d)[:120]}"
+                        if d.get("code") == "chainlink_key_required" and not CHAINLINK_KEY:
+                            break                      # no key: stop asking; official start prices are used instead
                     continue
                 p = d.get("payload") or {}
                 items = p.get("data") if isinstance(p.get("data"), list) else [p]
@@ -582,6 +637,9 @@ def polybolt_worker():
                 ws.close()
         except Exception:
             pass
+        if TW.status.startswith("refused") and not CHAINLINK_KEY:
+            time.sleep(3600)
+            continue
         time.sleep(back)
         back = min(120.0, back * 2)
 
@@ -589,11 +647,11 @@ def polybolt_worker():
 def exact_up(m, now):
     """chance Up wins, from the settlement rules themselves: Chainlink 60 s average at the close >= the one at the open"""
     if m.cl_start is None:
-        v = tw_at(m.o)
+        v = tw_at(m.o) or PTB.got.get(m.o)
         if v is None:
             return None
         m.cl_start = v
-    S, sg, b = PX.mid, PX.sig, TW.basis
+    S, sg, b = PX.mid, PX.sig, cur_basis()
     r = m.end - now
     if S <= 0 or sg <= 0 or b <= 0 or r <= 0 or now - PX.t > 3:
         return None
@@ -607,7 +665,8 @@ def exact_up(m, now):
         else:
             mean = ((60 - r) * a * b + r * Sc) / 60.0  # the locked-in part plus the part still to come
         sd = (r / 60.0) * sg * Sc * math.sqrt(r / 3.0)
-    sd = math.sqrt(sd * sd + (0.3e-4 * Sc) ** 2)       # allow ~0.3bp for our Binance-to-Chainlink conversion
+    conv = 0.3e-4 if b is TW.basis or b == TW.basis else 1.0e-4   # conversion error: ~0.3bp with the live feed, ~1bp from start prices
+    sd = math.sqrt(sd * sd + (conv * Sc) ** 2)
     return ncdf((mean - m.cl_start) / sd)
 
 
@@ -624,8 +683,11 @@ def fx_line():
     with TW.lock:
         bs = sorted(TW.bsamp)
         lastt = TW.pts[-1][0] if TW.pts else 0
-    tw = (f"Chainlink average feed {TW.status}, {TW.msgs} points, last {time.time() - lastt:.1f} s ago, Binance->Chainlink {1e4 * (TW.basis - 1):+.2f}bp "
-          f"(spread {1e4 * (bs[int(len(bs) * 0.9)] - bs[int(len(bs) * 0.1)]):.2f}bp)" if bs else f"Chainlink average feed {TW.status}, {TW.msgs} points")
+    fs = sorted(PTB.first_seen)
+    ptb = (f"official start prices: {len(PTB.got)} read, usually published {fs[len(fs) // 2]:.0f} s after the open, Binance->Chainlink {1e4 * (PTB.basis - 1):+.2f}bp from {PTB.n}"
+           if fs else "official start prices: none read yet")
+    tw = (f"{ptb} | Chainlink average feed {TW.status}, {TW.msgs} points, last {time.time() - lastt:.1f} s ago, Binance->Chainlink {1e4 * (TW.basis - 1):+.2f}bp "
+          f"(spread {1e4 * (bs[int(len(bs) * 0.9)] - bs[int(len(bs) * 0.1)]):.2f}bp)" if bs else f"{ptb} | Chainlink average feed {TW.status}, {TW.msgs} points")
     return (f"{tw} | REPORT fast feeds: Coinbase {FX.msgs['cb']} msgs ({age}), vs Binance it {lead(FX.leads['cb'])} | "
             f"Kraken {FX.msgs['kr']} msgs, vs Binance it {lead(FX.leads['kr'])}")
 
@@ -3061,7 +3123,7 @@ def main():
         workers.append(probe_worker)
     if TG_TOKEN and TG_CHAT:
         workers.append(telegram_worker)
-    workers += [coinbase_worker, kraken_worker] + ([polybolt_worker] if POLY_PRIVATE_KEY else [])
+    workers += [coinbase_worker, kraken_worker, ptb_worker] + ([polybolt_worker] if POLY_PRIVATE_KEY else [])
     for w in workers:
         threading.Thread(target=w, daemon=True, name=w.__name__).start()
     event("start", f"v{VERSION} {'LIVE' if LIVE else 'DRY RUN'} size {RUN.size:g} cap {RUN.cap:g}")
