@@ -49,12 +49,12 @@ Railway variables (same names as the 50secmaker bot where they overlap)
 import os, sys, time, json, math, sqlite3, threading, logging, signal, queue
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 import requests
 import websocket
 
-VERSION = "4.7"
+VERSION = "4.8"
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s", stream=sys.stdout)
 log = logging.getLogger("mm")
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -285,6 +285,149 @@ def event(kind, note=""):
     db("insert into events values(?,?,?)", (time.time(), kind, note[:500]))
 
 
+# ── market tape: a recording of the real market, for replaying any rule on past days ──
+# one gzip file per UTC hour in <database folder>/tape. Lines (times in ms):
+#   M,recv,o,up_token,down_token                         a market we follow
+#   S,recv,pm_ts,o,U|D,bids,asks                         full book snapshot (price:size;price:size... cents, best first)
+#   C,recv,pm_ts,o,U|D,B|A,price,size,best_bid,best_ask  one price level changed (size 0 = gone)
+#   T,recv,pm_ts,o,U|D,BUY|SELL,price,size               a trade print (taker side, on the token named)
+#   B,recv,mid                                           Binance BTCUSDT mid, every 100 ms
+#   P,recv,o,price_to_beat                               official start price (Chainlink 60 s average at the open)
+#   R,recv,o,UP|DOWN,price_to_beat,final_price           market result
+import gzip, shutil
+TAPE_ON = on_("TAPE", "on")
+TAPE_DAYS = envf("TAPE_DAYS", 7)
+
+
+class TAPE:
+    q = queue.Queue(maxsize=200000)
+    dir = os.path.join(os.path.dirname(DB_PATH) or ".", "tape")
+    status = "off" if not TAPE_ON else "starting"
+    lines = 0
+    dropped = 0
+    bn_t = 0.0
+    markets = {}          # o -> (up token, down token), for the results
+
+
+def tape(line):
+    if TAPE.status in ("recording", "starting"):
+        try:
+            TAPE.q.put_nowait(line)
+        except queue.Full:
+            TAPE.dropped += 1
+
+
+def tape_worker():
+    if not TAPE_ON:
+        return
+    last_check = 0.0
+    while not STOP.is_set():
+        try:
+            now = time.time()
+            if now - last_check > 60:
+                last_check = now
+                os.makedirs(TAPE.dir, exist_ok=True)
+                free = shutil.disk_usage(TAPE.dir).free
+                for f in sorted(os.listdir(TAPE.dir)):              # keep TAPE_DAYS days
+                    p = os.path.join(TAPE.dir, f)
+                    if now - os.path.getmtime(p) > TAPE_DAYS * 86400:
+                        os.remove(p)
+                if free < 500e6:
+                    if TAPE.status != "paused (disk nearly full)":
+                        log.info(f"tape PAUSED: only {free / 1e6:.0f} MB free")
+                    TAPE.status = "paused (disk nearly full)"
+                elif TAPE.status != "recording":
+                    TAPE.status = "recording"
+                    log.info(f"tape recording to {TAPE.dir} ({free / 1e9:.1f} GB free)")
+            batch = []
+            try:
+                batch.append(TAPE.q.get(timeout=1.0))
+                while len(batch) < 20000:
+                    batch.append(TAPE.q.get_nowait())
+            except queue.Empty:
+                pass
+            if not batch:
+                continue
+            name = datetime.fromtimestamp(time.time(), timezone.utc).strftime("%Y-%m-%d-%H") + ".csv.gz"
+            # each batch is its own complete gzip piece, so a file can be read at any moment and a crash loses at most one batch
+            with open(os.path.join(TAPE.dir, name), "ab") as f:
+                f.write(gzip.compress(("\n".join(batch) + "\n").encode(), compresslevel=6))
+            TAPE.lines += len(batch)
+            time.sleep(0.5)                                  # bigger batches compress better
+        except Exception as e:
+            err("tape", e)
+            time.sleep(2)
+
+
+def tape_market(o, toks):
+    if o not in TAPE.markets:
+        TAPE.markets[o] = tuple(toks)
+        tape(f"M,{int(time.time() * 1000)},{o},{toks[0]},{toks[1]}")
+
+
+def tape_msg(o, toks, msg, recv):
+    """write one Polymarket market message to the tape"""
+    et = msg.get("event_type")
+    r = int(recv * 1000)
+    ts = msg.get("timestamp") or ""
+    if et == "book":
+        tok = str(msg.get("asset_id"))
+        if tok not in toks:
+            return
+        sd = "U" if tok == toks[0] else "D"
+        bids = sorted(((round(float(x["price"]) * 100), float(x["size"])) for x in msg.get("bids") or [] if float(x["size"]) > 0), reverse=True)
+        asks = sorted((round(float(x["price"]) * 100), float(x["size"])) for x in msg.get("asks") or [] if float(x["size"]) > 0)
+        tape(f"S,{r},{ts},{o},{sd},{';'.join(f'{p}:{z:g}' for p, z in bids)},{';'.join(f'{p}:{z:g}' for p, z in asks)}")
+    elif et == "price_change":
+        for ch in msg.get("price_changes") or []:
+            tok = str(ch.get("asset_id"))
+            if tok not in toks:
+                continue
+            sd = "U" if tok == toks[0] else "D"
+            bb = round(float(ch["best_bid"]) * 100) if ch.get("best_bid") not in (None, "") else ""
+            ba = round(float(ch["best_ask"]) * 100) if ch.get("best_ask") not in (None, "") else ""
+            tape(f"C,{r},{ts},{o},{sd},{'B' if str(ch.get('side', '')).upper() == 'BUY' else 'A'},{round(float(ch['price']) * 100)},{float(ch['size']):g},{bb},{ba}")
+    elif et == "last_trade_price":
+        tok = str(msg.get("asset_id"))
+        if tok not in toks:
+            return
+        tape(f"T,{r},{ts},{o},{'U' if tok == toks[0] else 'D'},{str(msg.get('side', '')).upper()},{round(float(msg['price']) * 100)},{float(msg['size']):g}")
+
+
+def tape_results_step(now, done):
+    """results of every market we recorded, whether or not anything traded"""
+    for o in sorted(TAPE.markets):
+        if o in done or now < o + 300 + 60 or now - done.get(("t", o), 0) < 30:
+            continue
+        done[("t", o)] = now
+        if now > o + 300 + 7200:
+            done[o] = True
+            continue
+        try:
+            arr = requests.get(f"{GAMMA}/events", params={"slug": f"btc-updown-5m-{o}"}, timeout=6).json()
+            op = [float(x) for x in json.loads(((arr[0].get("markets") or [{}])[0]).get("outcomePrices") or "[]")]
+            meta = arr[0].get("eventMetadata") or {}
+            if len(op) == 2 and max(op) >= 0.99:
+                tape(f"R,{int(now * 1000)},{o},{'UP' if op[0] > op[1] else 'DOWN'},{meta.get('priceToBeat', '')},{meta.get('finalPrice', '')}")
+                done[o] = True
+        except Exception as e:
+            err("tape result", e)
+    if len(TAPE.markets) > 600:
+        for o in sorted(TAPE.markets)[:300]:
+            TAPE.markets.pop(o, None)
+
+
+def tape_line():
+    try:
+        fs = [f for f in os.listdir(TAPE.dir)] if os.path.isdir(TAPE.dir) else []
+        tot = sum(os.path.getsize(os.path.join(TAPE.dir, f)) for f in fs)
+        free = shutil.disk_usage(TAPE.dir).free / 1e9 if os.path.isdir(TAPE.dir) else 0
+    except Exception:
+        fs, tot, free = [], 0, 0
+    return (f"REPORT tape: {TAPE.status}, {TAPE.lines} lines written, {TAPE.dropped} dropped, {len(fs)} hour files, {tot / 1e6:.0f} MB on disk, "
+            f"{free:.1f} GB free, kept {TAPE_DAYS:g} days")
+
+
 class DIAG:
     """how old our data is by the time the bot has dealt with it (the exchange's own time stamp vs our clock), and how long the bot's loops stall"""
     bn = deque(maxlen=20000)       # Binance: seconds from Binance stamping a trade to our feed thread reaching it (same connection as the prices)
@@ -339,6 +482,9 @@ def on_tick(name, d, now):
         while h and now - h[0][0] > 1.0:
             h.popleft()
         PX.mid, PX.t = mid, now
+        if now - TAPE.bn_t >= 0.1:
+            TAPE.bn_t = now
+            tape(f"B,{int(now * 1000)},{mid:.2f}")
         with FX.lock:
             fx_jump("bn", now, mid)
         if not PX.sec or now - PX.sec[-1][0] >= 1.0:
@@ -503,9 +649,16 @@ class PTB:
 
 def ptb_worker():
     tried = {}
+    rdone = {}
     while not STOP.is_set():
         time.sleep(2.0)
         now = time.time()
+        try:
+            tape_results_step(now, rdone)
+        except Exception as e:
+            err("tape results", e)
+        if len(rdone) > 3000:
+            rdone.clear()
         for o in sorted({k[0] for k in list(MK)}):
             if o in PTB.got or now < o + 3 or now - tried.get(o, 0) < 5:
                 continue
@@ -517,6 +670,7 @@ def ptb_worker():
                     continue
                 v = float(v)
                 PTB.got[o] = v
+                tape(f"P,{int(now * 1000)},{o},{v}")
                 PTB.first_seen.append(now - o)
                 a, n = bn_avg(o - 60, o)
                 if a and n >= 45:
@@ -1898,8 +2052,14 @@ def market_ws(m):
                 if not raw or raw[0] not in "{[":
                     continue
                 data = json.loads(raw)
+                recv = time.time()
                 for msg in (data if isinstance(data, list) else [data]):
                     if isinstance(msg, dict):
+                        try:
+                            tape_market(o, m.tok)
+                            tape_msg(o, m.tok, msg, recv)
+                        except Exception as e:
+                            err("tape msg", e)
                         try:
                             ts = float(msg.get("timestamp") or 0)
                             if ts > 1e12:
@@ -2320,6 +2480,7 @@ def report_worker():
             log.info(f"REPORT feeds: binance {PX.msgs} msgs (first to deliver: {dict(PX.wins)}), {PX.jumps} guard pulls, vol {PX.sig * math.sqrt(31536000) * 100:.0f}%/yr | heartbeat ok {RUN.hb_ok} fail {RUN.hb_fail} | pending results {len(PENDING)}")
             log.info(diag_line())
             log.info(fx_line())
+            log.info(tape_line())
             if TG_SUMMARY_MIN > 0 and time.time() - last_tg >= TG_SUMMARY_MIN * 60:
                 last_tg = time.time()
                 tg(s)
@@ -2335,7 +2496,7 @@ HELP = ("commands:\n/status - where things stand\n/live off - no real orders; ke
         "/live - show the switches\n/pause - no new entries (what is held is still paired off)\n/resume - continue after /pause\n"
         "/stop - stop everything, paper included\n/start - continue after /stop\n/balance - cash and positions in the wallet\n/diag - check location, connection, keys, balance and signing (sends no order)\n/db - send the database file (every order and fill, with timings)\n/livedata [today] - live results + live markets and fills as CSV files\n/paperdata [today] - the same for paper\n"
         "/live on|off - real orders on or off (off = paper only)\n/paper on|off - while real orders are on, also run a paper bot in the same markets\n"
-        "/behind on|off|2 - never be the best bid (bid 1c, or 2c, under everyone else)\n/fillpause 2|off - after a fill, no new entry on that side for 2 s\n/reprice 2|off - move a resting order only when the price it wants is 2c away (fewer orders in flight)\n/size 10 - shares per order (never below the market's own minimum)\n/speedtest - how fast Polymarket is right now (3 real 1c orders, cancelled at once)\n/maxlag 0.5 - pause entries when orders take longer than this\n/reconnect - open a fresh connection to Polymarket\n/cancelmode batch|single - which way the bot cancels\n/slowmargin on|off - bid further under fair when real orders are slow\n/slowguard on|off - pull orders on a 1bp jump when real orders are slow\n/paperspeed real|fixed - paper orders take as long as real ones (real) or always the same (fixed)\n/livehours 0-9|off - real orders only in these Toronto hours\n/speedhours - real order speed by hour\n/minedge 5|off - new entries only where the bid is 5c+ under fair (pairing unchanged)\n/variants on|off - run the paper versions side by side (tk3, tk5, tk3r, tk3x, tk5x, lx3, lx1, lx3r, fx3; PAPER_VARIANTS picks)\n/variantdata [today|all|3d] - compare every version, with a CSV\n/probe on|off - automatic speed checks (one 1c order, cancelled at once) while not trading live\n/mintest 2 - try one real 2-share maker order at 1c, cancelled at once: does Polymarket take it?\n/rules - show the size and test rules\n/help")
+        "/behind on|off|2 - never be the best bid (bid 1c, or 2c, under everyone else)\n/fillpause 2|off - after a fill, no new entry on that side for 2 s\n/reprice 2|off - move a resting order only when the price it wants is 2c away (fewer orders in flight)\n/size 10 - shares per order (never below the market's own minimum)\n/speedtest - how fast Polymarket is right now (3 real 1c orders, cancelled at once)\n/maxlag 0.5 - pause entries when orders take longer than this\n/reconnect - open a fresh connection to Polymarket\n/cancelmode batch|single - which way the bot cancels\n/slowmargin on|off - bid further under fair when real orders are slow\n/slowguard on|off - pull orders on a 1bp jump when real orders are slow\n/paperspeed real|fixed - paper orders take as long as real ones (real) or always the same (fixed)\n/livehours 0-9|off - real orders only in these Toronto hours\n/speedhours - real order speed by hour\n/minedge 5|off - new entries only where the bid is 5c+ under fair (pairing unchanged)\n/tape [YYYY-MM-DD-HH] - market recording status, or send one hour of it\n/variants on|off - run the paper versions side by side (tk3, tk5, tk3r, tk3x, tk5x, lx3, lx1, lx3r, fx3; PAPER_VARIANTS picks)\n/variantdata [today|all|3d] - compare every version, with a CSV\n/probe on|off - automatic speed checks (one 1c order, cancelled at once) while not trading live\n/mintest 2 - try one real 2-share maker order at 1c, cancelled at once: does Polymarket take it?\n/rules - show the size and test rules\n/help")
 
 
 def load_state():
@@ -2704,6 +2865,22 @@ def handle_cmd(text):
         if arg in ("on", "off"):
             RUN.variants_on = arg == "on"; save_state(); event("tg-variants", arg)
         tg(f"paper versions side by side: {'ON' if RUN.variants_on else 'off'} ({', '.join(PAPER_VARIANTS)}) - from the next market. /variantdata to compare")
+    elif cmd == "/tape":
+        if not arg:
+            tg(tape_line().replace("REPORT ", "") + "\n/tape YYYY-MM-DD-HH sends that hour's file (UTC)")
+        else:
+            def go(a=arg):
+                p = os.path.join(TAPE.dir, a + ".csv.gz")
+                if not os.path.exists(p):
+                    tg(f"no tape file {a}.csv.gz")
+                    return
+                if os.path.getsize(p) > 48e6:
+                    tg(f"{a}.csv.gz is {os.path.getsize(p) / 1e6:.0f} MB, too big for Telegram")
+                    return
+                with open(p, "rb") as fh:
+                    requests.post(f"https://api.telegram.org/bot{TG_TOKEN}/sendDocument", data={"chat_id": TG_CHAT},
+                                  files={"document": (f"tape_{a}.csv.gz", fh.read())}, timeout=300)
+            POOL.submit(go)
     elif cmd == "/variantdata":
         def go(a=arg):
             txt, data = variant_report(a or "today")
@@ -3123,7 +3300,7 @@ def main():
         workers.append(probe_worker)
     if TG_TOKEN and TG_CHAT:
         workers.append(telegram_worker)
-    workers += [coinbase_worker, kraken_worker, ptb_worker] + ([polybolt_worker] if POLY_PRIVATE_KEY else [])
+    workers += [coinbase_worker, kraken_worker, ptb_worker, tape_worker] + ([polybolt_worker] if POLY_PRIVATE_KEY else [])
     for w in workers:
         threading.Thread(target=w, daemon=True, name=w.__name__).start()
     event("start", f"v{VERSION} {'LIVE' if LIVE else 'DRY RUN'} size {RUN.size:g} cap {RUN.cap:g}")
