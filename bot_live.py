@@ -54,7 +54,7 @@ from zoneinfo import ZoneInfo
 import requests
 import websocket
 
-VERSION = "4.5"
+VERSION = "4.6"
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s", stream=sys.stdout)
 log = logging.getLogger("mm")
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -113,12 +113,22 @@ VARIANT_DEFS = {
     "tkf5":    dict(engine="taker", margin=5, lat=0.25, size=50, cap=100, quiet=0, feed="fast"),
     # the taker rule run both ways: it also SELLS shares it holds when bid - fair - fee >= margin (fair says the side is worth clearly less)
     "tk3x":    dict(engine="taker", margin=3, lat=0.25, size=50, cap=100, quiet=0, sell=True),
+    # EXACT settlement pricing: these markets settle on Chainlink's 60-second average BTC/USD at the open vs at the close.
+    # The start line is read straight from Polymarket's own Chainlink average feed, and in the last minute the part of the closing
+    # average that is already locked in is counted exactly. No nudging toward the market's price.
+    #   lx3 / lx1 = buy in the LAST minute (60 s to 2 s before the close) when exact fair - ask - fee >= 3c / 1c
+    #   lx3r      = lx3 at the speed real orders have right now
+    #   fx3       = the exact fair price earlier in the market (15 s after the open to 60 s before the close), 3c
+    "lx3":     dict(engine="taker", margin=3, lat=0.25, size=50, cap=100, quiet=0, model="exact", win="late"),
+    "lx1":     dict(engine="taker", margin=1, lat=0.25, size=50, cap=100, quiet=0, model="exact", win="late"),
+    "lx3r":    dict(engine="taker", margin=3, lat=None, size=50, cap=100, quiet=0, model="exact", win="late"),
+    "fx3":     dict(engine="taker", margin=3, lat=0.25, size=50, cap=100, quiet=0, model="exact", win="full"),
     "tk5x":    dict(engine="taker", margin=5, lat=0.25, size=50, cap=100, quiet=0, sell=True),
     "old":     dict(min_edge=0, behind=0, fill_pause=0, reprice=1, quiet=0, price="old", after="pair"),
     "surv":    dict(min_edge=0, behind=0, fill_pause=0, reprice=1, quiet=0, price="fixed", after="survivor"),
     "survold": dict(min_edge=0, behind=0, fill_pause=0, reprice=1, quiet=0, price="old", after="survivor"),
 }
-PAPER_VARIANTS = [v.strip() for v in os.environ.get("PAPER_VARIANTS", "base,copy5,tk3,tk3s,tk5,tk3r,tkf,tkf5,tk3x,tk5x").split(",") if v.strip() in VARIANT_DEFS]    # sit out a market if BTC moved less than this (bp, high-low) in the 5 min before it opens; 0 = off
+PAPER_VARIANTS = [v.strip() for v in os.environ.get("PAPER_VARIANTS", "tk3,tk5,tk3r,tk3x,tk5x,lx3,lx1,lx3r,fx3").split(",") if v.strip() in VARIANT_DEFS]    # sit out a market if BTC moved less than this (bp, high-low) in the 5 min before it opens; 0 = off
 CANCEL_MODE = os.environ.get("CANCEL_MODE", "batch").strip().lower()   # batch | single (Telegram /cancelmode)
 PAPER_TOO = on_("PAPER_TOO", "off")      # while real orders are on, also run a separate paper bot in the same markets (Telegram /paper on|off)
 REPRICE = int(envf("REPRICE", 1))       # move a resting order only when the price it wants is this many cents away (1 = every cent, as before)
@@ -211,6 +221,8 @@ def db_worker():
     create table if not exists fills(ts real, id text, o int, side int, px int, qty real, src text, live int, variant text);
     create table if not exists markets(o int, cond text, live int, up_sh real, up_cost real, dn_sh real, dn_cost real, result text, pnl real, day text, settled real,
         kt real, official_start real, official_end real, rules text, variant text default 'main', primary key (o, live, variant));
+    create table if not exists calib(ts real, o int, secs_left int, fair_exact real, cl_start real, basis_bp real, btc real,
+        up_bid int, up_ask int, dn_bid int, dn_ask int, up_bid_sz real, up_ask_sz real, dn_bid_sz real, dn_ask_sz real);
     create table if not exists events(ts real, kind text, note text);
     """)
     for sql in ("alter table orders add column t_jump real", "alter table markets add column rules text", "alter table fills add column live int",
@@ -477,6 +489,128 @@ def kraken_worker():
         back = min(60.0, back * 2)
 
 
+class TW:
+    """Polymarket's live Chainlink BTC/USD 60-second average (what these markets settle on)"""
+    lock = threading.Lock()
+    pts = deque(maxlen=3000)           # (timestamp s, value)
+    msgs = 0
+    basis = 0.0                        # Chainlink average / Binance 60 s average over the same window (USD vs USDT etc.)
+    bsamp = deque(maxlen=600)
+    status = "not started"
+    raw_seen = 0
+
+
+def bn_avg(t0, t1):
+    pts = [p for t, p in list(PX.sec) if t0 < t <= t1]
+    return (sum(pts) / len(pts), len(pts)) if pts else (None, 0)
+
+
+def tw_point(ts, v):
+    with TW.lock:
+        if TW.pts and ts <= TW.pts[-1][0]:
+            return
+        TW.pts.append((ts, v))
+        TW.msgs += 1
+    a, n = bn_avg(ts - 60, ts)
+    if a and n >= 45:
+        b = v / a
+        with TW.lock:
+            TW.bsamp.append(b)
+            TW.basis = b if TW.basis == 0 else TW.basis + 0.05 * (b - TW.basis)
+
+
+def tw_at(ts):
+    with TW.lock:
+        best = None
+        for t, v in reversed(TW.pts):
+            if abs(t - ts) <= 1.5 and (best is None or abs(t - ts) < abs(best[0] - ts)):
+                best = (t, v)
+            if t < ts - 2:
+                break
+    return best[1] if best else None
+
+
+def polybolt_worker():
+    back = 2.0
+    while not STOP.is_set():
+        ws = None
+        try:
+            cr = clob().creds
+            ws = websocket.create_connection("wss://ws-live-v2.polymarket.com/ws", timeout=10)
+            ws.settimeout(10)
+            ws.send(json.dumps({"op": "auth", "rid": "a1", "auth": {"apiKey": cr.api_key, "secret": cr.api_secret, "passphrase": cr.api_passphrase}}))
+            ws.send(json.dumps({"op": "subscribe", "rid": "s1", "subscriptions": [
+                {"channel": "price.crypto.twap", "filter": {"symbol": "btcusd", "window_seconds": 60}}]}))
+            TW.status = "connected"
+            log.info("Chainlink average feed (PolyBolt) connected")
+            back = 2.0
+            last_ping = time.time()
+            while not STOP.is_set():
+                if time.time() - last_ping > 20:
+                    ws.send(json.dumps({"op": "ping"}))
+                    last_ping = time.time()
+                try:
+                    raw = ws.recv()
+                except websocket.WebSocketTimeoutException:
+                    continue
+                if not raw:
+                    continue
+                if TW.raw_seen < 4:                      # the first few replies, to see the feed's answers in the log
+                    TW.raw_seen += 1
+                    log.info(f"PolyBolt: {str(raw)[:300]}")
+                try:
+                    d = json.loads(raw)
+                except ValueError:
+                    continue
+                if d.get("channel") != "price.crypto.twap":
+                    if d.get("op") in ("error",) or d.get("error"):
+                        TW.status = f"error: {str(d)[:120]}"
+                    continue
+                p = d.get("payload") or {}
+                items = p.get("data") if isinstance(p.get("data"), list) else [p]
+                for x in items:
+                    try:
+                        tw_point(float(x["timestamp"]) / 1000.0, float(x.get("full_accuracy_value") or x["value"]))
+                    except (KeyError, TypeError, ValueError):
+                        pass
+                TW.status = "streaming"
+        except Exception as e:
+            TW.status = f"failed: {type(e).__name__}"
+            err("polybolt", e)
+        try:
+            if ws:
+                ws.close()
+        except Exception:
+            pass
+        time.sleep(back)
+        back = min(120.0, back * 2)
+
+
+def exact_up(m, now):
+    """chance Up wins, from the settlement rules themselves: Chainlink 60 s average at the close >= the one at the open"""
+    if m.cl_start is None:
+        v = tw_at(m.o)
+        if v is None:
+            return None
+        m.cl_start = v
+    S, sg, b = PX.mid, PX.sig, TW.basis
+    r = m.end - now
+    if S <= 0 or sg <= 0 or b <= 0 or r <= 0 or now - PX.t > 3:
+        return None
+    Sc = S * b                                         # BTC now, in Chainlink's terms
+    if r >= 60:
+        mean, sd = Sc, sg * Sc * math.sqrt(r - 40.0)   # the closing average of a random walk: variance (r - 40) s
+    else:
+        a, n = bn_avg(m.end - 60, now)
+        if a is None or n < 0.6 * (60 - r):
+            mean = Sc
+        else:
+            mean = ((60 - r) * a * b + r * Sc) / 60.0  # the locked-in part plus the part still to come
+        sd = (r / 60.0) * sg * Sc * math.sqrt(r / 3.0)
+    sd = math.sqrt(sd * sd + (0.3e-4 * Sc) ** 2)       # allow ~0.3bp for our Binance-to-Chainlink conversion
+    return ncdf((mean - m.cl_start) / sd)
+
+
 def fx_line():
     def lead(v):
         v = sorted(v)
@@ -487,7 +621,12 @@ def fx_line():
     a = sorted(FX.age["cb"])
     FX.age["cb"].clear()
     age = f"{a[len(a) // 2]:.2f} s old usually" if a else "no data"
-    return (f"REPORT fast feeds: Coinbase {FX.msgs['cb']} msgs ({age}), vs Binance it {lead(FX.leads['cb'])} | "
+    with TW.lock:
+        bs = sorted(TW.bsamp)
+        lastt = TW.pts[-1][0] if TW.pts else 0
+    tw = (f"Chainlink average feed {TW.status}, {TW.msgs} points, last {time.time() - lastt:.1f} s ago, Binance->Chainlink {1e4 * (TW.basis - 1):+.2f}bp "
+          f"(spread {1e4 * (bs[int(len(bs) * 0.9)] - bs[int(len(bs) * 0.1)]):.2f}bp)" if bs else f"Chainlink average feed {TW.status}, {TW.msgs} points")
+    return (f"{tw} | REPORT fast feeds: Coinbase {FX.msgs['cb']} msgs ({age}), vs Binance it {lead(FX.leads['cb'])} | "
             f"Kraken {FX.msgs['kr']} msgs, vs Binance it {lead(FX.leads['kr'])}")
 
 
@@ -764,6 +903,7 @@ class Mkt:
         self.kt = None                       # start line: Binance 60 s average before the open
         self.tk_pend, self.tk_last, self.tk_t, self.tk_fee = [], [0.0, 0.0], 0.0, 0.0
         self.tk_last_sell, self.tk_sold = [0.0, 0.0], [0.0, 0.0]
+        self.cl_start = None                  # Chainlink 60 s average at the open = the official start line
         self.taken = {}                      # (side, price) -> shares our paper taker already took there, until the book updates that level
         self.cq = [[], []]                   # the copy engine's own bids, per side
         self.cq_t = 0.0
@@ -786,7 +926,7 @@ class Mkt:
         if self.cfg and self.cfg.get("engine") == "taker":
             c = self.cfg
             self.rules = (f"engine=taker margin={c['margin']} delay={c['lat'] if c['lat'] is not None else 'real'} size={c['size']} cap={c['cap']} fee={TAKER_FEE}"
-                          f" feed={c.get('feed', 'binance')} sells={int(bool(c.get('sell')))}")
+                          f" feed={c.get('feed', 'binance')} sells={int(bool(c.get('sell')))} model={c.get('model', 'nudged')} window={c.get('win', 'normal')}")
         if self.cfg and self.cfg.get("engine") == "copy":
             self.rules = f"engine=copy size={self.cfg['size']} cap={self.cfg['cap']} minsz={self.cfg['minsz']} serial={int(self.cfg['serial'])}"
         self.last_fill = [0.0, 0.0]         # when each side was last filled
@@ -1275,15 +1415,26 @@ def taker_quote(m, now):
         return
     m.tk_t = now
     bu, bd = m.book
-    if not book_ok(m, now) or not (m.o + START_S <= now < m.end - END_S):
+    win = c.get("win", "normal")
+    if win == "late":
+        t_ok = m.end - 60 <= now < m.end - 2
+    else:
+        t_ok = m.o + START_S <= now < m.end - END_S
+    if not book_ok(m, now) or not t_ok:
         return
     mid = (bu.bb + bu.ba) / 2.0
-    if not (ZONE_LO <= mid <= ZONE_HI):
+    if win != "late" and not (ZONE_LO <= mid <= ZONE_HI):
         return
-    mod = model_up(m, now)
-    if mod is None or not m.bias_ok:
-        return
-    fu = max(0.01, min(0.99, mod + m.bias))
+    if c.get("model") == "exact":
+        fu = exact_up(m, now)
+        if fu is None:
+            return
+        fu = max(0.001, min(0.999, fu))
+    else:
+        mod = model_up(m, now)
+        if mod is None or not m.bias_ok:
+            return
+        fu = max(0.01, min(0.99, mod + m.bias))
     m.fair = fu
     lat = c["lat"]
     if lat is None:
@@ -1499,11 +1650,44 @@ def quote(m, now):
             (CX_POOL if m.live else PAPER_POOL).submit(do_cancel, m, cancel, now)
 
 
+CALIB_MARKS = (240, 180, 120, 90, 60, 45, 30, 20, 10, 5, 3)
+CALIB_DONE = set()
+
+
+def calib_step(now):
+    """record, once per market and mark, the exact fair price next to the book, to measure later how often the market misprices"""
+    seen = set()
+    for k, m in list(MK.items()):
+        if m.o in seen or now < m.o or now >= m.end:
+            continue
+        seen.add(m.o)
+        left = m.end - now
+        for cp in CALIB_MARKS:
+            if (m.o, cp) in CALIB_DONE or left > cp or left < cp - 1.5:
+                continue
+            CALIB_DONE.add((m.o, cp))
+            try:
+                fe = exact_up(m, now)
+                bu, bd = m.book
+                db("insert into calib(ts,o,secs_left,fair_exact,cl_start,basis_bp,btc,up_bid,up_ask,dn_bid,dn_ask,up_bid_sz,up_ask_sz,dn_bid_sz,dn_ask_sz) "
+                   "values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                   (now, m.o, cp, fe, m.cl_start, 1e4 * (TW.basis - 1) if TW.basis else None, PX.mid, bu.bb, bu.ba, bd.bb, bd.ba,
+                    bu.bids.get(bu.bb), bu.asks.get(bu.ba), bd.bids.get(bd.bb), bd.asks.get(bd.ba)))
+            except Exception as e:
+                err("calib", e)
+    if len(CALIB_DONE) > 20000:
+        CALIB_DONE.clear()
+
+
 def bias_worker():
     """the slow nudge of our fair price toward the market's own level: one step every 250 ms, exactly like the paper bot"""
     while not STOP.is_set():
         time.sleep(0.25)
         now = time.time()
+        try:
+            calib_step(now)
+        except Exception as e:
+            err("calib", e)
         for m in list(MK.values()):
             try:
                 with m.lock:
@@ -2089,7 +2273,7 @@ HELP = ("commands:\n/status - where things stand\n/live off - no real orders; ke
         "/live - show the switches\n/pause - no new entries (what is held is still paired off)\n/resume - continue after /pause\n"
         "/stop - stop everything, paper included\n/start - continue after /stop\n/balance - cash and positions in the wallet\n/diag - check location, connection, keys, balance and signing (sends no order)\n/db - send the database file (every order and fill, with timings)\n/livedata [today] - live results + live markets and fills as CSV files\n/paperdata [today] - the same for paper\n"
         "/live on|off - real orders on or off (off = paper only)\n/paper on|off - while real orders are on, also run a paper bot in the same markets\n"
-        "/behind on|off|2 - never be the best bid (bid 1c, or 2c, under everyone else)\n/fillpause 2|off - after a fill, no new entry on that side for 2 s\n/reprice 2|off - move a resting order only when the price it wants is 2c away (fewer orders in flight)\n/size 10 - shares per order (never below the market's own minimum)\n/speedtest - how fast Polymarket is right now (3 real 1c orders, cancelled at once)\n/maxlag 0.5 - pause entries when orders take longer than this\n/reconnect - open a fresh connection to Polymarket\n/cancelmode batch|single - which way the bot cancels\n/slowmargin on|off - bid further under fair when real orders are slow\n/slowguard on|off - pull orders on a 1bp jump when real orders are slow\n/paperspeed real|fixed - paper orders take as long as real ones (real) or always the same (fixed)\n/livehours 0-9|off - real orders only in these Toronto hours\n/speedhours - real order speed by hour\n/minedge 5|off - new entries only where the bid is 5c+ under fair (pairing unchanged)\n/variants on|off - run the paper versions side by side (base, copy5, tk3, tk3s, tk5, tk3r, tkf, tkf5, tk3x, tk5x; PAPER_VARIANTS picks)\n/variantdata [today|all|3d] - compare every version, with a CSV\n/probe on|off - automatic speed checks (one 1c order, cancelled at once) while not trading live\n/mintest 2 - try one real 2-share maker order at 1c, cancelled at once: does Polymarket take it?\n/rules - show the size and test rules\n/help")
+        "/behind on|off|2 - never be the best bid (bid 1c, or 2c, under everyone else)\n/fillpause 2|off - after a fill, no new entry on that side for 2 s\n/reprice 2|off - move a resting order only when the price it wants is 2c away (fewer orders in flight)\n/size 10 - shares per order (never below the market's own minimum)\n/speedtest - how fast Polymarket is right now (3 real 1c orders, cancelled at once)\n/maxlag 0.5 - pause entries when orders take longer than this\n/reconnect - open a fresh connection to Polymarket\n/cancelmode batch|single - which way the bot cancels\n/slowmargin on|off - bid further under fair when real orders are slow\n/slowguard on|off - pull orders on a 1bp jump when real orders are slow\n/paperspeed real|fixed - paper orders take as long as real ones (real) or always the same (fixed)\n/livehours 0-9|off - real orders only in these Toronto hours\n/speedhours - real order speed by hour\n/minedge 5|off - new entries only where the bid is 5c+ under fair (pairing unchanged)\n/variants on|off - run the paper versions side by side (tk3, tk5, tk3r, tk3x, tk5x, lx3, lx1, lx3r, fx3; PAPER_VARIANTS picks)\n/variantdata [today|all|3d] - compare every version, with a CSV\n/probe on|off - automatic speed checks (one 1c order, cancelled at once) while not trading live\n/mintest 2 - try one real 2-share maker order at 1c, cancelled at once: does Polymarket take it?\n/rules - show the size and test rules\n/help")
 
 
 def load_state():
@@ -2312,7 +2496,7 @@ def variant_report(which="today"):
         pcs = sorted(c for a, b, c in x if c)
         L.append(f"{k}: {len(x)} | {money(tot)} | {100 * tot / sh:+.2f}c | {100 * sum(a > 0 for a, b, c in x) / len(x):.0f}% | "
                  f"{pcs[len(pcs) // 2]:.1f}c" if pcs else f"{k}: {len(x)} | {money(tot)} | {100 * tot / sh:+.2f}c | {100 * sum(a > 0 for a, b, c in x) / len(x):.0f}% | -")
-    L.append("base = pair-only FIXED, copy = exact copy of the other bot (50 shares), copy5 = the same at 5 shares, tk3/tk3s/tk5/tk3r = the other bot's taker rule (3c at 0.25 s / 3c at 0.5 s / 5c at 0.25 s / 3c at real order speed), tkf/tkf5 = the same on the fastest BTC feed, tk3x/tk5x = the same that also sells when the bid is above fair, fees included, baseq = base with the other bot's fill rule, old = pair-only OLD, surv = survivor FIXED, survold = survivor OLD, edgeN = base but only enters N c+ under fair; main = your Telegram settings")
+    L.append("base = pair-only FIXED, copy = exact copy of the other bot (50 shares), copy5 = the same at 5 shares, tk3/tk3s/tk5/tk3r = the other bot's taker rule (3c at 0.25 s / 3c at 0.5 s / 5c at 0.25 s / 3c at real order speed), tkf/tkf5 = the same on the fastest BTC feed, tk3x/tk5x = the same that also sells when the bid is above fair, lx3/lx1/lx3r = exact settlement pricing in the last minute, fx3 = exact pricing earlier, fees included, baseq = base with the other bot's fill rule, old = pair-only OLD, surv = survivor FIXED, survold = survivor OLD, edgeN = base but only enters N c+ under fair; main = your Telegram settings")
     b = io.StringIO(); w = csv.writer(b)
     w.writerow(["version", "market start (Toronto)", "winner", "result $", "up shares", "up cost $", "down shares", "down cost $", "pair cost (c)", "rules"])
     for lv, v, o, res, pnl, us, uc, ds, dc, rules in rows:
@@ -2877,7 +3061,7 @@ def main():
         workers.append(probe_worker)
     if TG_TOKEN and TG_CHAT:
         workers.append(telegram_worker)
-    workers += [coinbase_worker, kraken_worker]
+    workers += [coinbase_worker, kraken_worker] + ([polybolt_worker] if POLY_PRIVATE_KEY else [])
     for w in workers:
         threading.Thread(target=w, daemon=True, name=w.__name__).start()
     event("start", f"v{VERSION} {'LIVE' if LIVE else 'DRY RUN'} size {RUN.size:g} cap {RUN.cap:g}")
