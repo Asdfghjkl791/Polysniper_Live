@@ -54,7 +54,7 @@ from zoneinfo import ZoneInfo
 import requests
 import websocket
 
-VERSION = "5.1"
+VERSION = "5.2"
 COIN = os.environ.get("COIN", "BTC").strip().upper() or "BTC"      # set by the bot itself for its extra-coin processes; leave it unset in Railway
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] " + ("" if COIN == "BTC" else f"COIN {COIN} ") + "%(message)s", stream=sys.stdout)
 log = logging.getLogger("mm")
@@ -111,6 +111,8 @@ VARIANT_DEFS = {
     "tk3s":    dict(engine="taker", margin=3, lat=0.5, size=50, cap=100, quiet=0),
     "tk5":     dict(engine="taker", margin=5, lat=0.25, size=50, cap=100, quiet=0),
     "tk7":     dict(engine="taker", margin=7, lat=0.25, size=50, cap=100, quiet=0),     # pickier: 7c edge
+    "tk12":    dict(engine="taker", margin=12, lat=0.25, size=50, cap=100, quiet=0),    # 12c edge
+    "tk15":    dict(engine="taker", margin=15, lat=0.25, size=50, cap=100, quiet=0),    # 15c edge
     "tk3r":    dict(engine="taker", margin=3, lat=None, size=50, cap=100, quiet=0),   # delay = how long real orders take right now
     # the same taker rule, but BTC's price comes from whichever exchange moved last (Binance, Coinbase or Kraken, the latter two
     # converted to Binance's level): if Coinbase or Kraken reach Amsterdam first, the fair price moves sooner
@@ -133,7 +135,7 @@ VARIANT_DEFS = {
     "surv":    dict(min_edge=0, behind=0, fill_pause=0, reprice=1, quiet=0, price="fixed", after="survivor"),
     "survold": dict(min_edge=0, behind=0, fill_pause=0, reprice=1, quiet=0, price="old", after="survivor"),
 }
-PAPER_VARIANTS = [v.strip() for v in os.environ.get("PAPER_VARIANTS", "tk3,tk5,tk7,tk3r,tk3x,tk5x,lx3,lx1,lx3r,fx3").split(",") if v.strip() in VARIANT_DEFS]    # sit out a market if BTC moved less than this (bp, high-low) in the 5 min before it opens; 0 = off
+PAPER_VARIANTS = [v.strip() for v in os.environ.get("PAPER_VARIANTS", "tk3,tk5,tk7,tk12,tk15,tk3r,tk3x,tk5x,lx3,lx1,lx3r,fx3").split(",") if v.strip() in VARIANT_DEFS]    # sit out a market if BTC moved less than this (bp, high-low) in the 5 min before it opens; 0 = off
 CANCEL_MODE = os.environ.get("CANCEL_MODE", "batch").strip().lower()   # batch | single (Telegram /cancelmode)
 PAPER_TOO = on_("PAPER_TOO", "off")      # while real orders are on, also run a separate paper bot in the same markets (Telegram /paper on|off)
 REPRICE = int(envf("REPRICE", 1))       # move a resting order only when the price it wants is this many cents away (1 = every cent, as before)
@@ -2591,7 +2593,7 @@ HELP = ("commands:\n/status - where things stand\n/live off - no real orders; ke
         "/live - show the switches\n/pause - no new entries (what is held is still paired off)\n/resume - continue after /pause\n"
         "/stop - stop everything, paper included\n/start - continue after /stop\n/balance - cash and positions in the wallet\n/diag - check location, connection, keys, balance and signing (sends no order)\n/db - send the database file (every order and fill, with timings)\n/livedata [today] - live results + live markets and fills as CSV files\n/paperdata [today] - the same for paper\n"
         "/live on|off - real orders on or off (off = paper only)\n/paper on|off - while real orders are on, also run a paper bot in the same markets\n"
-        "/behind on|off|2 - never be the best bid (bid 1c, or 2c, under everyone else)\n/fillpause 2|off - after a fill, no new entry on that side for 2 s\n/reprice 2|off - move a resting order only when the price it wants is 2c away (fewer orders in flight)\n/size 10 - shares per order (never below the market's own minimum)\n/speedtest - how fast Polymarket is right now (3 real 1c orders, cancelled at once)\n/maxlag 0.5 - pause entries when orders take longer than this\n/reconnect - open a fresh connection to Polymarket\n/cancelmode batch|single - which way the bot cancels\n/slowmargin on|off - bid further under fair when real orders are slow\n/slowguard on|off - pull orders on a 1bp jump when real orders are slow\n/paperspeed real|fixed - paper orders take as long as real ones (real) or always the same (fixed)\n/livehours 0-9|off - real orders only in these Toronto hours\n/speedhours - real order speed by hour\n/minedge 5|off - new entries only where the bid is 5c+ under fair (pairing unchanged)\n/coins [today|all|2d] - the paper takers on BTC, ETH, SOL and XRP side by side\n/replay [coin] [hours] [rules] - test taker rules on the recording (/replay help)\n/tape [YYYY-MM-DD-HH] - market recording status, or send one hour of it\n/variants on|off - run the paper versions side by side (tk3, tk5, tk7, tk3r, tk3x, tk5x, lx3, lx1, lx3r, fx3; PAPER_VARIANTS picks)\n/variantdata [today|all|3d] - compare every version, with a CSV\n/probe on|off - automatic speed checks (one 1c order, cancelled at once) while not trading live\n/mintest 2 - try one real 2-share maker order at 1c, cancelled at once: does Polymarket take it?\n/rules - show the size and test rules\n/help")
+        "/behind on|off|2 - never be the best bid (bid 1c, or 2c, under everyone else)\n/fillpause 2|off - after a fill, no new entry on that side for 2 s\n/reprice 2|off - move a resting order only when the price it wants is 2c away (fewer orders in flight)\n/size 10 - shares per order (never below the market's own minimum)\n/speedtest - how fast Polymarket is right now (3 real 1c orders, cancelled at once)\n/maxlag 0.5 - pause entries when orders take longer than this\n/reconnect - open a fresh connection to Polymarket\n/cancelmode batch|single - which way the bot cancels\n/slowmargin on|off - bid further under fair when real orders are slow\n/slowguard on|off - pull orders on a 1bp jump when real orders are slow\n/paperspeed real|fixed - paper orders take as long as real ones (real) or always the same (fixed)\n/livehours 0-9|off - real orders only in these Toronto hours\n/speedhours - real order speed by hour\n/minedge 5|off - new entries only where the bid is 5c+ under fair (pairing unchanged)\n/coins [today|all|2d] - the paper takers on BTC, ETH, SOL and XRP side by side\n/replay [coin] [hours] [rules] - test taker rules on the recording (/replay help)\n/tape [YYYY-MM-DD-HH] - market recording status, or send one hour of it\n/variants on|off - run the paper versions side by side (tk3, tk5, tk7, tk12, tk15, tk3r, tk3x, tk5x, lx3, lx1, lx3r, fx3; PAPER_VARIANTS picks)\n/variantdata [today|all|3d] - compare every version, with a CSV\n/probe on|off - automatic speed checks (one 1c order, cancelled at once) while not trading live\n/mintest 2 - try one real 2-share maker order at 1c, cancelled at once: does Polymarket take it?\n/rules - show the size and test rules\n/help")
 
 
 def load_state():
@@ -3169,7 +3171,7 @@ def coins_worker():
                 again[c] = time.time() + 60
                 env = {k: v for k, v in os.environ.items() if not k.startswith(("POLY_", "TELEGRAM_", "CHAINLINK_"))}
                 env.update(COIN=c, DB_PATH=coin_db(c), LIVE_ENABLED="off", COINS="off", TG_SUMMARY_MIN="0",
-                           PAPER_VARIANTS=os.environ.get("COIN_VARIANTS", "tk3,tk3s,tk5,tk7,tk3x,fx3,base"),
+                           PAPER_VARIANTS=os.environ.get("COIN_VARIANTS", "tk3,tk3s,tk5,tk7,tk12,tk15,tk3x,fx3,base"),
                            TAPE_DEPTH=os.environ.get("COIN_TAPE_DEPTH", "6"), TAPE_KEEP_FREE_MB="2000", TAPE_DAYS="4")
                 try:
                     os.makedirs(os.path.dirname(coin_db(c)) or ".", exist_ok=True)
