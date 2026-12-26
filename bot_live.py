@@ -54,7 +54,7 @@ from zoneinfo import ZoneInfo
 import requests
 import websocket
 
-VERSION = "5.3"
+VERSION = "5.4"
 COIN = os.environ.get("COIN", "BTC").strip().upper() or "BTC"      # set by the bot itself for its extra-coin processes; leave it unset in Railway
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] " + ("" if COIN == "BTC" else f"COIN {COIN} ") + "%(message)s", stream=sys.stdout)
 log = logging.getLogger("mm")
@@ -115,6 +115,8 @@ VARIANT_DEFS = {
     "tk15":    dict(engine="taker", margin=15, lat=0.25, size=50, cap=100, quiet=0),    # 15c edge
     "tk14m":   dict(engine="taker", margin=14, lat=0.25, size=50, cap=100, quiet=0, move=5),    # 14c edge, and the coin moved that way in the last 5 s
     "tk14m5":  dict(engine="taker", margin=14, lat=0.25, size=5, cap=10, quiet=0, move=5),     # the same with 5-share orders
+    "tk14s":   dict(engine="taker", margin=14, lat=0.25, size=50, cap=100, quiet=0, move=5, hold=10, once=True),   # tk14m, one buy per market, sold again after 10 s
+    "tk14s5":  dict(engine="taker", margin=14, lat=0.25, size=5, cap=10, quiet=0, move=5, hold=10, once=True),     # the same with 5-share orders
     "tk3r":    dict(engine="taker", margin=3, lat=None, size=50, cap=100, quiet=0),   # delay = how long real orders take right now
     # the same taker rule, but BTC's price comes from whichever exchange moved last (Binance, Coinbase or Kraken, the latter two
     # converted to Binance's level): if Coinbase or Kraken reach Amsterdam first, the fair price moves sooner
@@ -137,7 +139,7 @@ VARIANT_DEFS = {
     "surv":    dict(min_edge=0, behind=0, fill_pause=0, reprice=1, quiet=0, price="fixed", after="survivor"),
     "survold": dict(min_edge=0, behind=0, fill_pause=0, reprice=1, quiet=0, price="old", after="survivor"),
 }
-PAPER_VARIANTS = [v.strip() for v in os.environ.get("PAPER_VARIANTS", "tk3,tk5,tk7,tk12,tk15,tk14m,tk14m5,tk3r,tk3x,tk5x,lx3,lx1,lx3r,fx3").split(",") if v.strip() in VARIANT_DEFS]    # sit out a market if BTC moved less than this (bp, high-low) in the 5 min before it opens; 0 = off
+PAPER_VARIANTS = [v.strip() for v in os.environ.get("PAPER_VARIANTS", "tk3,tk5,tk7,tk12,tk15,tk14m,tk14m5,tk14s,tk14s5,tk3r,tk3x,tk5x,lx3,lx1,lx3r,fx3").split(",") if v.strip() in VARIANT_DEFS]    # sit out a market if BTC moved less than this (bp, high-low) in the 5 min before it opens; 0 = off
 CANCEL_MODE = os.environ.get("CANCEL_MODE", "batch").strip().lower()   # batch | single (Telegram /cancelmode)
 PAPER_TOO = on_("PAPER_TOO", "off")      # while real orders are on, also run a separate paper bot in the same markets (Telegram /paper on|off)
 REPRICE = int(envf("REPRICE", 1))       # move a resting order only when the price it wants is this many cents away (1 = every cent, as before)
@@ -1179,6 +1181,8 @@ class Mkt:
         self.kt = None                       # start line: Binance 60 s average before the open
         self.tk_pend, self.tk_last, self.tk_t, self.tk_fee = [], [0.0, 0.0], 0.0, 0.0
         self.tk_last_sell, self.tk_sold = [0.0, 0.0], [0.0, 0.0]
+        self.tk_lots = []                     # "hold" rules: what was bought and when, until it is sold again
+        self.tk_buys = 0                      # buys that filled in this market
         self.fee = RUN.market_fee             # this market's own taker fee rate, as Polymarket lists it
         self.pm_ts = 0.0                      # Polymarket's own time stamp on its latest message here (used by replays of the "fresh" rule)
         self.cl_start = None                  # Chainlink 60 s average at the open = the official start line
@@ -1677,6 +1681,14 @@ def taker_arrive(m, o, now):
         if got <= 0:
             return
         m.sh[s] -= got
+        if m.cfg.get("hold"):
+            x = got
+            for l in m.tk_lots:
+                if l[0] == s and x > 0:
+                    y = min(l[1], x)
+                    l[1] -= y
+                    x -= y
+            m.tk_lots[:] = [l for l in m.tk_lots if l[1] > 1e-6]
         m.cost[s] -= cost - fee                  # money back, less the fee (cost can go below zero: it is "spent minus received")
         m.tk_fee += fee
         m.tk_sold[s] += got
@@ -1700,6 +1712,9 @@ def taker_arrive(m, o, now):
         return
     m.sh[s] += got
     m.cost[s] += cost + fee                      # the fee is part of what the shares cost us
+    m.tk_buys += 1
+    if m.cfg.get("hold"):
+        m.tk_lots.append([s, got, now])
     m.tk_fee += fee
     m.fills += 1
     db("insert into fills(ts,id,o,side,px,qty,src,live,variant) values(?,?,?,?,?,?,?,?,?)",
@@ -1715,6 +1730,16 @@ def taker_quote(m, now):
     if now - m.tk_t < 0.25:
         return
     m.tk_t = now
+    if c.get("hold") and m.tk_lots and now < m.end - 1 and book_ok(m, now):      # "hold": sell what was bought this many seconds ago, at the best bids
+        for s in (0, 1):
+            old = sum(l[1] for l in m.tk_lots if l[0] == s and now - l[2] >= c["hold"])
+            bid = m.book[s].bb
+            if old > 1e-6 and bid >= 1 and now - m.tk_last_sell[s] >= 1.0 and not any(o.get("sell") and o["s"] == s for o in m.tk_pend):
+                lt = c["lat"] if c["lat"] is not None else 0.5
+                m.tk_pend.append({"s": s, "px": max(1, bid - 3), "size": min(old, m.sh[s]), "due": now + lt, "t": now, "sell": True})
+                m.tk_last_sell[s] = now
+    if c.get("once") and (m.tk_buys or any(not o.get("sell") for o in m.tk_pend)):     # "once": one buy per market
+        return
     if c.get("fresh") and now - m.pm_ts > c["fresh"]:      # "fresh": sit out while Polymarket's latest message is older than this
         return
     bu, bd = m.book
@@ -1763,6 +1788,8 @@ def taker_quote(m, now):
             continue
         m.tk_pend.append({"s": s, "px": ask, "size": size, "due": now + lat, "t": now})
         m.tk_last[s] = now
+        if c.get("once"):
+            break
     if c.get("sell"):
         for s in (0, 1):
             held = m.sh[s] - sum(o["size"] for o in m.tk_pend if o.get("sell") and o["s"] == s)
@@ -2393,14 +2420,14 @@ def settle_worker():
             with ST_LOCK:
                 for i in m.orders:
                     ORD.pop(i, None)
-            if m.sh[0] + m.sh[1] > 0 and m.variant != "main":
+            if (m.sh[0] + m.sh[1] > 0 or sum(m.tk_sold) > 0) and m.variant != "main":
                 roll_day(now)
                 if d == RUN.day:
                     vd = RUN.var_day.setdefault(m.variant, [0.0, 0])
                     vd[0] += pnl
                     vd[1] += 1
                 log.info(f"SETTLED {hm(m.o)} {'UP' if up else 'DOWN'} [paper {m.variant}] | Up {m.sh[0]:.2f} sh ${m.cost[0]:.2f}, Down {m.sh[1]:.2f} sh ${m.cost[1]:.2f} | "
-                         f"pairs {min(m.sh):.2f} | result {pnl:+.2f} | {m.variant} today {RUN.var_day.get(m.variant, [0, 0])[0]:+.2f} over {RUN.var_day.get(m.variant, [0, 0])[1]}")
+                         f"pairs {min(m.sh):.2f}" + (f" | sold {sum(m.tk_sold):.2f}" if sum(m.tk_sold) > 0 else "") + f" | result {pnl:+.2f} | {m.variant} today {RUN.var_day.get(m.variant, [0, 0])[0]:+.2f} over {RUN.var_day.get(m.variant, [0, 0])[1]}")
             elif m.sh[0] + m.sh[1] > 0:
                 roll_day(now)
                 if d == RUN.day and m.live == LIVE:
@@ -2608,7 +2635,7 @@ HELP = ("commands:\n/status - where things stand\n/live off - no real orders; ke
         "/live - show the switches\n/pause - no new entries (what is held is still paired off)\n/resume - continue after /pause\n"
         "/stop - stop everything, paper included\n/start - continue after /stop\n/balance - cash and positions in the wallet\n/diag - check location, connection, keys, balance and signing (sends no order)\n/db - send the database file (every order and fill, with timings)\n/livedata [today] - live results + live markets and fills as CSV files\n/paperdata [today] - the same for paper\n"
         "/live on|off - real orders on or off (off = paper only)\n/paper on|off - while real orders are on, also run a paper bot in the same markets\n"
-        "/behind on|off|2 - never be the best bid (bid 1c, or 2c, under everyone else)\n/fillpause 2|off - after a fill, no new entry on that side for 2 s\n/reprice 2|off - move a resting order only when the price it wants is 2c away (fewer orders in flight)\n/size 10 - shares per order (never below the market's own minimum)\n/speedtest - how fast Polymarket is right now (3 real 1c orders, cancelled at once)\n/maxlag 0.5 - pause entries when orders take longer than this\n/reconnect - open a fresh connection to Polymarket\n/cancelmode batch|single - which way the bot cancels\n/slowmargin on|off - bid further under fair when real orders are slow\n/slowguard on|off - pull orders on a 1bp jump when real orders are slow\n/paperspeed real|fixed - paper orders take as long as real ones (real) or always the same (fixed)\n/livehours 0-9|off - real orders only in these Toronto hours\n/speedhours - real order speed by hour\n/minedge 5|off - new entries only where the bid is 5c+ under fair (pairing unchanged)\n/coins [today|all|2d] - the paper takers on BTC, ETH, SOL and XRP side by side\n/replay [coin] [hours] [rules] - test taker rules on the recording (/replay help)\n/tape [YYYY-MM-DD-HH] - market recording status, or send one hour of it\n/variants on|off - run the paper versions side by side (tk3, tk5, tk7, tk12, tk15, tk14m, tk14m5, tk3r, tk3x, tk5x, lx3, lx1, lx3r, fx3; PAPER_VARIANTS picks)\n/variantdata [today|all|3d] - compare every version, with a CSV\n/probe on|off - automatic speed checks (one 1c order, cancelled at once) while not trading live\n/mintest 2 - try one real 2-share maker order at 1c, cancelled at once: does Polymarket take it?\n/rules - show the size and test rules\n/help")
+        "/behind on|off|2 - never be the best bid (bid 1c, or 2c, under everyone else)\n/fillpause 2|off - after a fill, no new entry on that side for 2 s\n/reprice 2|off - move a resting order only when the price it wants is 2c away (fewer orders in flight)\n/size 10 - shares per order (never below the market's own minimum)\n/speedtest - how fast Polymarket is right now (3 real 1c orders, cancelled at once)\n/maxlag 0.5 - pause entries when orders take longer than this\n/reconnect - open a fresh connection to Polymarket\n/cancelmode batch|single - which way the bot cancels\n/slowmargin on|off - bid further under fair when real orders are slow\n/slowguard on|off - pull orders on a 1bp jump when real orders are slow\n/paperspeed real|fixed - paper orders take as long as real ones (real) or always the same (fixed)\n/livehours 0-9|off - real orders only in these Toronto hours\n/speedhours - real order speed by hour\n/minedge 5|off - new entries only where the bid is 5c+ under fair (pairing unchanged)\n/coins [today|all|2d] - the paper takers on BTC, ETH, SOL and XRP side by side\n/replay [coin] [hours] [rules] - test taker rules on the recording (/replay help)\n/tape [YYYY-MM-DD-HH] - market recording status, or send one hour of it\n/variants on|off - run the paper versions side by side (tk3, tk5, tk7, tk12, tk15, tk14m, tk14m5, tk14s, tk14s5, tk3r, tk3x, tk5x, lx3, lx1, lx3r, fx3; PAPER_VARIANTS picks)\n/variantdata [today|all|3d] - compare every version, with a CSV\n/probe on|off - automatic speed checks (one 1c order, cancelled at once) while not trading live\n/mintest 2 - try one real 2-share maker order at 1c, cancelled at once: does Polymarket take it?\n/rules - show the size and test rules\n/help")
 
 
 def load_state():
@@ -2805,7 +2832,8 @@ def variant_report(which="today", path=None):
     since = datetime.now(TOR).replace(hour=0, minute=0, second=0, microsecond=0).timestamp() if which == "today" else (
         time.time() - 86400 * float(which[:-1]) if which.endswith("d") and which[:-1].replace(".", "").isdigit() else 0)
     rows = con.execute("select live, coalesce(variant,'main'), o, result, pnl, up_sh, up_cost, dn_sh, dn_cost, rules from markets "
-                       "where pnl is not null and up_sh+dn_sh>0 and o>=? order by o", (since,)).fetchall()
+                       "where pnl is not null and (up_sh+dn_sh>0 or abs(pnl)>1e-9) and o>=? order by o", (since,)).fetchall()
+    sold = {(v, o): -q for v, o, q in con.execute("select variant, o, sum(qty) from fills where o>=? and qty<0 group by 1, 2", (since,))}     # shares sold again before the end
     con.close()
     first = {}
     for lv, v, o, *_ in rows:
@@ -2817,7 +2845,7 @@ def variant_report(which="today", path=None):
         if o < start:
             continue
         k = "LIVE" if lv else ("paper main" if v == "main" else "paper " + v)
-        by.setdefault(k, []).append((pnl, us + ds, (uc / us + dc / ds) * 100 if us and ds else None))
+        by.setdefault(k, []).append((pnl, us + ds + (0 if lv else sold.get((v, o), 0)), (uc / us + dc / ds) * 100 if us and ds else None))
     if not by:
         return "no settled markets for the versions yet", None
     order = ["LIVE", "paper main"] + ["paper " + v for v in PAPER_VARIANTS]
@@ -2829,8 +2857,8 @@ def variant_report(which="today", path=None):
         x = by[k]
         tot, sh = sum(a for a, b, c in x), sum(b for a, b, c in x)
         pcs = sorted(c for a, b, c in x if c)
-        L.append(f"{k}: {len(x)} | {money(tot)} | {100 * tot / sh:+.2f}c | {100 * sum(a > 0 for a, b, c in x) / len(x):.0f}% | "
-                 f"{pcs[len(pcs) // 2]:.1f}c" if pcs else f"{k}: {len(x)} | {money(tot)} | {100 * tot / sh:+.2f}c | {100 * sum(a > 0 for a, b, c in x) / len(x):.0f}% | -")
+        L.append(f"{k}: {len(x)} | {money(tot)} | {100 * tot / max(sh, 1e-9):+.2f}c | {100 * sum(a > 0 for a, b, c in x) / len(x):.0f}% | "
+                 f"{pcs[len(pcs) // 2]:.1f}c" if pcs else f"{k}: {len(x)} | {money(tot)} | {100 * tot / max(sh, 1e-9):+.2f}c | {100 * sum(a > 0 for a, b, c in x) / len(x):.0f}% | -")
     L.append("base = pair-only FIXED, copy = exact copy of the other bot (50 shares), copy5 = the same at 5 shares, tk3/tk3s/tk5/tk3r = the other bot's taker rule (3c at 0.25 s / 3c at 0.5 s / 5c at 0.25 s / 3c at real order speed), tkf/tkf5 = the same on the fastest BTC feed, tk3x/tk5x = the same that also sells when the bid is above fair, lx3/lx1/lx3r = exact settlement pricing in the last minute, fx3 = exact pricing earlier, fees included, baseq = base with the other bot's fill rule, old = pair-only OLD, surv = survivor FIXED, survold = survivor OLD, edgeN = base but only enters N c+ under fair; main = your Telegram settings")
     b = io.StringIO(); w = csv.writer(b)
     w.writerow(["version", "market start (Toronto)", "winner", "result $", "up shares", "up cost $", "down shares", "down cost $", "pair cost (c)", "rules"])
@@ -2864,7 +2892,7 @@ def send_db():
 # ── replay: run taker rules over the recorded market (a separate low-priority process, so trading is never slowed) ──
 REPLAY_RULES = "tk3 tk5 tk3x tk5x 3c+fresh 5c+fresh 7c 3c@0.5 5c@0.5 lx3 fx3"
 REPLAY_HELP = ("/replay [coin] [hours] [rules] - test taker rules on the recorded market, e.g. /replay 24, /replay eth 12 or /replay 12 tk5 5c@0.5+fresh+sell\n"
-               "rule = tk3, tk5, tk3x, tk5x, lx3, lx1, fx3 or your own: 4c@0.3 = 4c edge, 0.3 s delay; add +move (coin moved that way in the last 5 s), +fresh (+fresh0.1), +sell, +late (last minute), +exact")
+               "rule = tk3, tk5, tk3x, tk5x, lx3, lx1, fx3 or your own: 4c@0.3 = 4c edge, 0.3 s delay; add +move (coin moved that way in the last 5 s), +hold10 (sell after 10 s), +once (one buy per market), +fresh (+fresh0.1), +sell, +late (last minute), +exact")
 
 
 def replay_rule(name):
@@ -2887,6 +2915,10 @@ def replay_rule(name):
             c["fresh"] = float(f.group(1) or 0.25)
         elif a == "move":
             c["move"] = 5
+        elif a == "once":
+            c["once"] = True
+        elif re.fullmatch(r"hold\d+", a):
+            c["hold"] = int(a[4:])
         elif a == "sell":
             c["sell"] = True
         elif a == "late":
@@ -3121,7 +3153,7 @@ def replay_report(done, rules, info, took):
         for o, res, k in done:
             m = k.ms[i]
             if m.fills:
-                x.append((o, m.sh[0 if res == "UP" else 1] - m.cost[0] - m.cost[1], m.sh[0] + m.sh[1] + 2 * sum(m.tk_sold)))
+                x.append((o, m.sh[0 if res == "UP" else 1] - m.cost[0] - m.cost[1], m.sh[0] + m.sh[1] + sum(m.tk_sold)))
         if not x:
             L.append(f"{name}: no trades")
             continue
@@ -3188,7 +3220,7 @@ def coins_worker():
                 again[c] = time.time() + 60
                 env = {k: v for k, v in os.environ.items() if not k.startswith(("POLY_", "TELEGRAM_", "CHAINLINK_"))}
                 env.update(COIN=c, DB_PATH=coin_db(c), LIVE_ENABLED="off", COINS="off", TG_SUMMARY_MIN="0",
-                           PAPER_VARIANTS=os.environ.get("COIN_VARIANTS", "tk3,tk3s,tk5,tk7,tk12,tk15,tk14m,tk14m5,tk3x,fx3,base"),
+                           PAPER_VARIANTS=os.environ.get("COIN_VARIANTS", "tk3,tk3s,tk5,tk7,tk12,tk15,tk14m,tk14m5,tk14s,tk14s5,tk3x,fx3,base"),
                            TAPE_DEPTH=os.environ.get("COIN_TAPE_DEPTH", "6"), TAPE_KEEP_FREE_MB="2000", TAPE_DAYS="4")
                 try:
                     os.makedirs(os.path.dirname(coin_db(c)) or ".", exist_ok=True)
